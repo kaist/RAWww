@@ -441,6 +441,9 @@ msgstr ""
 msgid "В папке назначения уже есть «{name}»."
 msgstr ""
 
+msgid "Применить для всех"
+msgstr ""
+
 msgid "Пропустить"
 msgstr ""
 

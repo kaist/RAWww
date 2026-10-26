@@ -94,6 +94,47 @@ class AppStateTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self) -> None:
+        # Фильтры и открытые вкладки пользователя не должны менять исходные
+        # данные тестов или получать записи от тестовых окон.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        settings_path = str(Path(temporary.name) / "settings.ini")
+        settings_factory = patch(
+            "rawww.app._application_settings",
+            side_effect=lambda: QSettings(settings_path, QSettings.Format.IniFormat),
+        )
+        settings_factory.start()
+        self.addCleanup(settings_factory.stop)
+        self.addCleanup(self._dispose_test_windows)
+
+    def _dispose_test_windows(self) -> None:
+        """Закрывает владельцев фоновых работ и завершает удаление Qt между тестами."""
+        for widget in self.app.topLevelWidgets():
+            widget.close()
+            widget.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_destroyed_workspace_cancels_deferred_ui_callbacks(self) -> None:
+        callbacks = []
+        with (
+            patch.object(Workspace, "_focus_grid_panel", lambda owner: callbacks.append("focus")),
+            patch.object(Workspace, "_restore_favorites_height", lambda owner: callbacks.append("favorites")),
+        ):
+            workspace = Workspace(defer_initial_scan=True)
+            workspace.close()
+            workspace.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.app.processEvents()
+        self.assertEqual(callbacks, [])
+
+    def test_closed_workspace_does_not_touch_grid_or_favorites(self) -> None:
+        host = SimpleNamespace(closing=True, grid=Mock(), favorites_splitter=Mock())
+        Workspace._focus_grid_panel(host)
+        Workspace._restore_favorites_height(host)
+        self.assertEqual(host.grid.mock_calls, [])
+        self.assertEqual(host.favorites_splitter.mock_calls, [])
+
     def test_player_widgets_are_never_top_level_windows(self) -> None:
         parent = QWidget()
         view = FullView(parent)
@@ -107,6 +148,27 @@ class AppStateTests(unittest.TestCase):
         view.close()
         view.deleteLater()
         parent.deleteLater()
+
+    def test_ctrl_a_selects_visible_files_only(self) -> None:
+        from rawww.app import DIRECTORY_ROLE, PhotoGrid
+
+        grid = PhotoGrid()
+        for name, is_dir in (("folder", True), ("photo.jpg", False), ("hidden.jpg", False), ("video.mp4", False)):
+            item = QListWidgetItem(name)
+            item.setData(DIRECTORY_ROLE, is_dir)
+            grid.addItem(item)
+        grid.item(2).setHidden(True)
+        grid.item(0).setSelected(True)
+        QTest.keyClick(grid, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual([item.text() for item in grid.selectedItems()], ["photo.jpg", "video.mp4"])
+        grid.clear()
+        folder = QListWidgetItem("only folder", grid)
+        folder.setData(DIRECTORY_ROLE, True)
+        folder.setSelected(True)
+        grid.selectAll()
+        self.assertEqual(grid.selectedItems(), [])
+        grid.close()
+        grid.deleteLater()
 
     def test_folder_icon_requests_square_hidpi_pixmap(self) -> None:
         requested = []
@@ -255,6 +317,7 @@ class AppStateTests(unittest.TestCase):
     def test_active_burst_mutation_does_not_reload_folder_from_watcher(self) -> None:
         frame = BurstFrame(Path("/photos/roll.cr3"), 0, 3)
         host = SimpleNamespace(
+            cloud_account_id=None,
             _selection_progress=None,
             _upload_progress=None,
             _file_mutation_waiting=False,
@@ -1350,6 +1413,7 @@ class AppStateTests(unittest.TestCase):
             host = SimpleNamespace(
                 current_dir=current,
                 _deactivate_shotsync=Mock(),
+                _leave_cloud_source=Mock(),
                 _set_tree_root_for_path=Mock(),
                 _last_directory_for_volume=Mock(return_value=remembered),
                 load_directory=Mock(),

@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
 from rawww.app import MainWindow, Workspace
 from rawww.dialogs import QuickTransferDialog
@@ -50,6 +50,56 @@ class TransferQueueTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.manager.shutdown()
         self.temp.cleanup()
+
+    def test_conflict_checkbox_defaults_to_checked_and_remembers_changes(self) -> None:
+        parent = QWidget()
+        parent.settings = self.settings
+        observed = []
+
+        def choose() -> None:
+            dialog = QApplication.activeModalWidget()
+            observed.append(dialog.checkBox().isChecked())
+            dialog.checkBox().setChecked(False)
+            dialog.defaultButton().click()
+
+        for _ in range(2):
+            QTimer.singleShot(0, choose)
+            result = Workspace._resolve_transfer_conflict(parent, Path("source.jpg"), Path("target.jpg"), False)
+            self.assertEqual(result, ("rename", False))
+        self.assertEqual(observed, [True, False])
+        parent.close()
+
+    def test_conflict_action_applies_only_to_current_batch(self) -> None:
+        root = Path(self.temp.name)
+        source_dir, destination = root / "source", root / "destination"
+        source_dir.mkdir()
+        destination.mkdir()
+        sources = [source_dir / name for name in ("one.jpg", "two.jpg", "three.jpg")]
+        for source in sources:
+            source.touch()
+            (destination / source.name).touch()
+        self.settings.setValue("transfers/auto_rename_conflicts", False)
+        for resolution in ("skip", "rename", "replace", "cancel"):
+            for apply_to_all in (True, False):
+                with self.subTest(resolution=resolution, apply_to_all=apply_to_all):
+                    manager = Mock()
+                    manager.target_reserved.return_value = False
+                    host = SimpleNamespace(
+                        settings=self.settings, transfer_manager=manager,
+                        _resolve_transfer_conflict=Mock(return_value=(resolution, apply_to_all)),
+                        _queued_renamed_transfer_target=Workspace._renamed_transfer_target,
+                    )
+                    for _ in range(2):
+                        host._resolve_transfer_conflict.reset_mock()
+                        Workspace._enqueue_transfer(host, sources, destination, Qt.DropAction.CopyAction)
+                        expected = 1 if apply_to_all or resolution == "cancel" else 3
+                        self.assertEqual(host._resolve_transfer_conflict.call_count, expected)
+                    if resolution in ("skip", "cancel"):
+                        manager.enqueue.assert_not_called()
+                    else:
+                        entries = manager.enqueue.call_args.args[0]
+                        self.assertEqual(len(entries), 3)
+                        self.assertTrue(all(entry.replace == (resolution == "replace") for entry in entries))
 
     def test_stale_external_progress_does_not_rewind_worker_counters(self) -> None:
         task = TransferTask([], Path(), False, external_runner=lambda task, manager: None)

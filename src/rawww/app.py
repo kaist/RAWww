@@ -35,7 +35,7 @@ from typing import Callable
 
 from send2trash import send2trash
 
-from PySide6.QtCore import QBuffer, QDir, QEasingCurve, QEvent, QFileInfo, QFileSystemWatcher, QLibraryInfo, QPoint, QPointF, QProcess, QPropertyAnimation, QRect, QRectF, QIODevice, QMimeData, QSettings, QSize, QSizeF, Qt, QTimer, QTranslator, Signal, QObject, QStorageInfo, QItemSelectionModel, QStandardPaths, QUrl, QStringListModel
+from PySide6.QtCore import QBuffer, QDir, QEasingCurve, QEvent, QFileInfo, QFileSystemWatcher, QLibraryInfo, QPoint, QPointF, QProcess, QPropertyAnimation, QRect, QRectF, QIODevice, QMimeData, QSettings, QSize, QSizeF, Qt, QTimer, QTranslator, Signal, QObject, QStorageInfo, QItemSelection, QItemSelectionModel, QStandardPaths, QUrl, QStringListModel
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QDrag, QFont, QFontMetricsF, QGuiApplication, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache, QPolygon, QScreen, QTextCharFormat, QTextFormat, QTextObjectInterface, QWindow
 from PySide6.QtMultimedia import QAudioInput, QAudioOutput, QMediaCaptureSession, QMediaFormat, QMediaPlayer, QMediaRecorder, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -1127,9 +1127,27 @@ class PhotoGrid(QListWidget):
         self.verticalScrollBar().rangeChanged.connect(self._queue_card_size_update)
         self._update_card_size()
 
+    def selectAll(self) -> None:  # noqa: N802
+        """Выделяет только видимые файлы, используя тип карточки без обращения к диску."""
+        selection = QItemSelection()
+        first = None
+        for row in range(self.count() + 1):
+            item = self.item(row) if row < self.count() else None
+            selectable = (
+                item is not None and not item.isHidden()
+                and not item.data(DIRECTORY_ROLE)
+                and bool(item.flags() & Qt.ItemFlag.ItemIsSelectable)
+            )
+            if selectable and first is None:
+                first = row
+            elif not selectable and first is not None:
+                selection.select(self.model().index(first, 0), self.model().index(row - 1, 0))
+                first = None
+        self.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
     def _queue_card_size_update(self, _minimum: int, _maximum: int) -> None:
         """Пересчитывает карточки после того, как Qt окончательно уложит полосу прокрутки."""
-        QTimer.singleShot(0, self._update_card_size)
+        QTimer.singleShot(0, self, self._update_card_size)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Сообщает, что после изменения размера набор видимых кадров поменялся."""
@@ -2248,7 +2266,7 @@ class RichCodeCommentEdit(QTextEdit):
         if self._rendering: return
         raw, position = self.text(), self._raw_cursor()
         self._render(raw, position)
-        QTimer.singleShot(0, self._offer_codes)
+        QTimer.singleShot(0, self, self._offer_codes)
 
     def _offer_codes(self) -> None:
         """Показывает подходящие коды замены рядом с текущим маркером."""
@@ -2304,7 +2322,7 @@ class RichCodeCommentEdit(QTextEdit):
         self._hide_suggestions()
         self._completer.popup().hide()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
-        QTimer.singleShot(0, lambda: self.setFocus(Qt.FocusReason.OtherFocusReason))
+        QTimer.singleShot(0, self, lambda: self.setFocus(Qt.FocusReason.OtherFocusReason))
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         popup = self._suggestion_popup
@@ -3071,7 +3089,7 @@ class FullView(QFrame):
         self.series_strip.set_orientation(portrait=vertical)
         self._sync_series_panel_width()
         self._apply_strip_level()
-        QTimer.singleShot(0, self._position_video_controls)
+        QTimer.singleShot(0, self, self._position_video_controls)
 
     def _sync_series_panel_width(self) -> None:
         """Подгоняет рамку серии под фактическую ширину карточек текущей ориентации."""
@@ -3084,7 +3102,7 @@ class FullView(QFrame):
         self._strip_level = level
         self._apply_strip_level()
         _application_settings().setValue("viewer_strip_level", level)
-        QTimer.singleShot(0, self._position_video_controls)
+        QTimer.singleShot(0, self, self._position_video_controls)
 
     def cycle_strip(self, step: int) -> None:
         self.set_strip_level(self._strip_level + step)
@@ -3633,12 +3651,12 @@ class FullView(QFrame):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self.image_view.update()
-        QTimer.singleShot(0, self._position_video_controls)
-        QTimer.singleShot(0, self._position_face_filter_chip)
-        QTimer.singleShot(0, self._position_counter)
-        QTimer.singleShot(0, self._position_mark_indicator)
-        QTimer.singleShot(0, self._position_face_search_loader)
-        QTimer.singleShot(0, self._position_audio_toggle)
+        QTimer.singleShot(0, self, self._position_video_controls)
+        QTimer.singleShot(0, self, self._position_face_filter_chip)
+        QTimer.singleShot(0, self, self._position_counter)
+        QTimer.singleShot(0, self, self._position_mark_indicator)
+        QTimer.singleShot(0, self, self._position_face_search_loader)
+        QTimer.singleShot(0, self, self._position_audio_toggle)
 
     def _position_face_filter_chip(self) -> None:
         if not self.face_filter_chip.isVisible():
@@ -4675,11 +4693,11 @@ class CenteredSearchEdit(QLineEdit):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._center_action_buttons)
+        QTimer.singleShot(0, self, self._center_action_buttons)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        QTimer.singleShot(0, self._center_action_buttons)
+        QTimer.singleShot(0, self, self._center_action_buttons)
 
 class GridZoomControls(QFrame):
     """Компактные элементы управления наложением для изменения размера миниатюр.
@@ -5451,10 +5469,10 @@ class Workspace(QMainWindow):
 
         self._create_actions()
         initial_scan_delay = 350 if defer_initial_scan else 0
-        QTimer.singleShot(initial_scan_delay, self._load_initial_local_directory)
-        QTimer.singleShot(0, self._focus_grid_panel)
-        QTimer.singleShot(0, self._restore_face_filter_chip)
-        QTimer.singleShot(5_000, self._start_cache_maintenance)
+        QTimer.singleShot(initial_scan_delay, self, self._load_initial_local_directory)
+        QTimer.singleShot(0, self, self._focus_grid_panel)
+        QTimer.singleShot(0, self, self._restore_face_filter_chip)
+        QTimer.singleShot(5_000, self, self._start_cache_maintenance)
 
     def _load_initial_local_directory(self) -> None:
         """Не даёт отложенному стартовому сканированию затереть уже выбранное облако."""
@@ -6032,7 +6050,7 @@ class Workspace(QMainWindow):
             self.favorites_splitter.setStretchFactor(2, 0)
         self.favorites_splitter.splitterMoved.connect(lambda *_: self._save_favorites_height())
         local_layout.addWidget(self.favorites_splitter, 1)
-        QTimer.singleShot(0, self._restore_favorites_height)
+        QTimer.singleShot(0, self, self._restore_favorites_height)
 
         self.shotsync_panel = ShotSyncPanel(icon_provider=_fomantic_icon)
         self.shotsync_panel.loginRequested.connect(self._show_shotsync_login)
@@ -6735,6 +6753,9 @@ class Workspace(QMainWindow):
         self.dir_tree.setFocus(Qt.FocusReason.TabFocusReason)
 
     def _focus_grid_panel(self) -> None:
+        """Передаёт фокус сетке, если вкладка ещё не начала закрываться."""
+        if self.closing:
+            return
         if self.grid.currentItem() is None and self.grid.count() > 0:
             self.grid.setCurrentRow(0)
         self.grid.setFocus(Qt.FocusReason.TabFocusReason)
@@ -6836,8 +6857,8 @@ class Workspace(QMainWindow):
 
     def eventFilter(self, watched, event) -> bool:
         if watched is getattr(self, "grid_content_stack", None) and event.type() == QEvent.Type.Resize:
-            QTimer.singleShot(0, self._position_grid_zoom_controls)
-            QTimer.singleShot(0, lambda: self._set_grid_restore_loader_visible(self.grid_restore_loader.isVisible()))
+            QTimer.singleShot(0, self, self._position_grid_zoom_controls)
+            QTimer.singleShot(0, self, lambda: self._set_grid_restore_loader_visible(self.grid_restore_loader.isVisible()))
         if watched is getattr(self, "status_panel", None) and event.type() == QEvent.Type.Resize:
             self._fit_status_text()
         if event.type() == QEvent.Type.KeyPress and self.stack.currentWidget() is self.grid_page:
@@ -7202,7 +7223,7 @@ class Workspace(QMainWindow):
         self._set_favorites(values)
 
     def _restore_favorites_height(self) -> None:
-        if not hasattr(self, "favorites_splitter"):
+        if self.closing or not hasattr(self, "favorites_splitter"):
             return
         requested = self.settings.value("sidebar/favorites_height", 144, int)
         visible_widgets = sum(
@@ -7569,7 +7590,8 @@ class Workspace(QMainWindow):
                 return candidate
         raise OSError(_("Не удалось подобрать свободное имя"))
 
-    def _resolve_transfer_conflict(self, source: Path, target: Path, move: bool) -> str:
+    def _resolve_transfer_conflict(self, source: Path, target: Path, move: bool) -> tuple[str, bool]:
+        """Возвращает действие и область его применения; сохраняет только состояние галочки."""
         question = _("Что сделать при перемещении «{name}»?") if move else _("Что сделать при копировании «{name}»?")
         dialog = QMessageBox(self)
         dialog.setObjectName("transferConflictDialog")
@@ -7577,20 +7599,25 @@ class Workspace(QMainWindow):
         dialog.setWindowTitle(_("Файл уже существует"))
         dialog.setText(_("В папке назначения уже есть «{name}».").format(name=target.name))
         dialog.setInformativeText(question.format(name=source.name))
+        apply_to_all = QCheckBox(_("Применить для всех"), dialog)
+        apply_to_all.setChecked(self.settings.value("transfers/apply_to_all", True, bool))
+        dialog.setCheckBox(apply_to_all)
         skip = dialog.addButton(_("Пропустить"), QMessageBox.ButtonRole.ActionRole)
         rename = dialog.addButton(_("Переименовать"), QMessageBox.ButtonRole.ActionRole)
         replace = dialog.addButton(_("Заменить"), QMessageBox.ButtonRole.DestructiveRole)
         cancel = dialog.addButton(_("Отмена"), QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(rename)
         dialog.exec()
+        checked = apply_to_all.isChecked()
+        self.settings.setValue("transfers/apply_to_all", checked)
         chosen = dialog.clickedButton()
         if chosen is skip:
-            return "skip"
+            return "skip", checked
         if chosen is rename:
-            return "rename"
+            return "rename", checked
         if chosen is replace:
-            return "replace"
-        return "cancel"
+            return "replace", checked
+        return "cancel", checked
 
     def _receive_dropped_paths(
         self,
@@ -7671,6 +7698,7 @@ class Workspace(QMainWindow):
                 self._ignore_folder_changes_until,
                 monotonic() + FOLDER_CHANGE_DEBOUNCE_MS / 1_000 + 0.5,
             )
+        conflict_resolution = None
         for completed, source in enumerate(sources, start=1):
             try:
                 source_resolved = source.resolve()
@@ -7687,7 +7715,11 @@ class Workspace(QMainWindow):
                 continue
             target = destination / source.name
             if target.exists():
-                resolution = self._resolve_transfer_conflict(source, target, move)
+                resolution = conflict_resolution
+                if resolution is None:
+                    resolution, apply_to_all = self._resolve_transfer_conflict(source, target, move)
+                    if apply_to_all:
+                        conflict_resolution = resolution
                 if resolution == "cancel":
                     break
                 if resolution == "skip":
@@ -7755,6 +7787,7 @@ class Workspace(QMainWindow):
         auto_rename = self.settings.value("transfers/auto_rename_conflicts", True, bool)
         entries: list[TransferEntry] = []
         errors: list[str] = []
+        conflict_resolution = "rename" if auto_rename else None
         for source in sources:
             try:
                 source_resolved = source.resolve()
@@ -7771,7 +7804,11 @@ class Workspace(QMainWindow):
             target = destination / source.name
             replace = False
             if target.exists() or self.transfer_manager.target_reserved(target):
-                resolution = "rename" if auto_rename else self._resolve_transfer_conflict(source, target, move)
+                resolution = conflict_resolution
+                if resolution is None:
+                    resolution, apply_to_all = self._resolve_transfer_conflict(source, target, move)
+                    if apply_to_all:
+                        conflict_resolution = resolution
                 if resolution == "cancel":
                     break
                 if resolution == "skip":
@@ -14353,7 +14390,7 @@ class Workspace(QMainWindow):
         # Видимая часть ленты может быть шире окна вокруг текущего кадра
         # (особенно у высокой вертикальной ленты), поэтому после раскладки
         # дополнительно продвигаем именно то, что реально попало на экран.
-        QTimer.singleShot(0, self._prioritize_visible_full_strip_thumbs)
+        QTimer.singleShot(0, self, self._prioritize_visible_full_strip_thumbs)
 
     def _prioritize_full_strip_thumbs(self, current: Path, strip_paths: list[Path], series: list[Path]) -> None:
         """Продвигает миниатюры актуальных лент в общей очереди сетки."""
@@ -14433,7 +14470,7 @@ class Workspace(QMainWindow):
             start = new_start
         if (start, end) != self._full_strip_range:
             self._full_strip_range = (start, end)
-            QTimer.singleShot(0, self._prioritize_visible_full_strip_thumbs)
+            QTimer.singleShot(0, self, self._prioritize_visible_full_strip_thumbs)
 
     def _prioritize_strip_thumbs(self, paths: list[Path]) -> None:
         """Ставит элементы ленты перед фоновым сканированием в экранном порядке."""

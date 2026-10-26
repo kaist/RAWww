@@ -446,6 +446,9 @@ msgstr "Datei existiert bereits"
 msgid "В папке назначения уже есть «{name}»."
 msgstr "Der Zielordner enthält bereits «{name}»."
 
+msgid "Применить для всех"
+msgstr "Für alle übernehmen"
+
 msgid "Пропустить"
 msgstr "Überspringen"
 
