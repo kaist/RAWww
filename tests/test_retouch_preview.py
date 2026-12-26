@@ -121,27 +121,31 @@ class _StubRetoucher:
     def __init__(self) -> None:
         self.mask_calls = 0
         self.process_calls = 0
-        self.neural_calls = 0
         self.finish_calls = 0
 
     def skin_masks(self, rgb: np.ndarray) -> SkinMasks:
         self.mask_calls += 1
         return SkinMasks(np.full(rgb.shape[:2], 255, dtype=np.uint8), None, 100.0)
 
-    def retouch_skin(self, rgb: np.ndarray, settings: RetouchSettings, masks: SkinMasks | None = None) -> np.ndarray:
+    def retouch_skin(
+        self,
+        rgb: np.ndarray,
+        settings: RetouchSettings,
+        masks: SkinMasks | None = None,
+        *,
+        cache=None,
+        stale=None,
+    ) -> np.ndarray | None:
         self.process_calls += 1
         assert masks is not None, "предпросмотр обязан переиспользовать маски"
-        assert not settings.neural_retouch, "нейроретушь идёт отдельным шагом"
+        assert cache is not None
+        if stale is not None and stale():
+            return None
         return rgb
 
     def finish(self, rgb: np.ndarray, settings: RetouchSettings) -> np.ndarray:
-        # Цвет и таблица обязаны ложиться после нейроретуши, а не до неё.
+        # Цвет и таблица обязаны ложиться после ретуши кожи, а не до неё.
         self.finish_calls += 1
-        assert self.finish_calls > self.neural_calls
-        return rgb
-
-    def neural_retouch(self, rgb: np.ndarray, mask: np.ndarray, strength: float) -> np.ndarray:
-        self.neural_calls += 1
         return rgb
 
 
@@ -231,37 +235,42 @@ class PreviewWorkerTests(unittest.TestCase):
 
     def test_masks_are_computed_once_for_the_frame(self) -> None:
         self._prepare_frame()
-        self._run(RetouchSettings(neural_retouch=False))
-        self._run(RetouchSettings(tone_strength=0.9, neural_retouch=False))
+        self._run(RetouchSettings(tone_strength=0.0, heal_strength=0.0))
+        self._run(RetouchSettings(tone_strength=0.9, heal_strength=0.0))
 
         self.assertEqual(self.retoucher.mask_calls, 1)
         self.assertEqual(self.retoucher.process_calls, 2)
 
     def test_original_is_sent_once_per_frame(self) -> None:
         self._prepare_frame()
-        first = self._run(RetouchSettings(neural_retouch=False))
-        second = self._run(RetouchSettings(neural_retouch=False))
+        first = self._run(RetouchSettings(tone_strength=0.0, heal_strength=0.0))
+        second = self._run(RetouchSettings(tone_strength=0.0, heal_strength=0.0))
 
         self.assertIn("before", first[0])
         self.assertNotIn("before", second[0])
 
-    def test_colour_result_arrives_before_neural(self) -> None:
+    def test_exact_result_is_sent_after_skin_stages(self) -> None:
         self._prepare_frame()
-        events = self._run(RetouchSettings(neural_retouch=True))
+        events = self._run(RetouchSettings(heal_strength=0.5, tone_strength=0.5))
 
-        self.assertEqual([event["exact"] for event in events], [False, True])
-        self.assertEqual(self.retoucher.neural_calls, 1)
+        self.assertEqual([event["exact"] for event in events], [True])
+        self.assertEqual(self.retoucher.process_calls, 1)
+        self.assertEqual(self.retoucher.finish_calls, 1)
 
-    def test_stale_request_skips_neural_stage(self) -> None:
+    def test_stale_request_skips_result(self) -> None:
         """Ползунок уехал дальше: дорогой этап для устаревшей задачи не считается."""
         self._prepare_frame()
         checks = iter((False, True, True))
         capture = _Capture()
         with redirect_stdout(capture):
-            self.preview.run({"source": "photo.jpg"}, RetouchSettings(neural_retouch=True), stale=lambda: next(checks))
+            self.preview.run(
+                {"source": "photo.jpg"},
+                RetouchSettings(heal_strength=0.5, tone_strength=0.5),
+                stale=lambda: next(checks),
+            )
 
-        self.assertEqual([event["exact"] for event in capture.events()], [False])
-        self.assertEqual(self.retoucher.neural_calls, 0)
+        self.assertEqual(capture.events(), [])
+        self.assertEqual(self.retoucher.finish_calls, 0)
 
 
 class WorkerStreamTests(unittest.TestCase):
@@ -301,7 +310,7 @@ class WorkerStreamTests(unittest.TestCase):
         from rawww import retouch_worker
 
         job = {
-            "settings": {"tone_strength": 0.0, "neural_retouch": False},
+            "settings": {"tone_strength": 0.0, "heal_strength": 0.0},
             "tasks": [{"source": "a.jpg", "target": "b.jpg", "max_side": None}],
             "preview": False,
         }
@@ -380,7 +389,7 @@ class BatchPipelineTests(unittest.TestCase):
 
         self.assertEqual(retouch_worker._frame_workers(2, memory_gb=32), 1)
         self.assertEqual(retouch_worker._frame_workers(8, memory_gb=32), 2)
-        self.assertEqual(retouch_worker._frame_workers(16, memory_gb=32), 5)
+        self.assertEqual(retouch_worker._frame_workers(16, memory_gb=32), 4)
         self.assertEqual(retouch_worker._frame_workers(32, memory_gb=64), 6)
 
     def test_frame_workers_use_two_frames_on_gpu(self) -> None:
@@ -410,8 +419,8 @@ class BatchPipelineTests(unittest.TestCase):
         self.assertEqual(retouch_worker._frame_workers(16, neural=True, memory_gb=8, megapixels=45), 2)
         self.assertGreaterEqual(retouch_worker._memory_gb(), 0.5)
 
-    def test_batch_asks_for_more_frames_when_neural_is_off(self) -> None:
-        """Выключенная нейроретушь обязана дойти до выбора числа кадров."""
+    def test_batch_asks_for_more_frames_when_models_are_off(self) -> None:
+        """Без активных этапов модели не нужны, и окно кадров можно расширить."""
         from rawww import retouch_worker
 
         asked: list[bool] = []
@@ -420,8 +429,11 @@ class BatchPipelineTests(unittest.TestCase):
             "_frame_workers",
             lambda cpus=None, neural=True, **kwargs: asked.append(neural) or 1,
         ):
-            retouch_worker._batch(object(), [], RetouchSettings(neural_retouch=False))
-            retouch_worker._batch(object(), [], RetouchSettings(neural_retouch=True, neural_strength=.5))
+            retouch_worker._batch(
+                object(), [],
+                RetouchSettings(tone_strength=0, matte_strength=0, dodge_burn=0, heal_strength=0),
+            )
+            retouch_worker._batch(object(), [], RetouchSettings(heal_strength=.5))
         self.assertEqual(asked, [False, True])
 
     def test_batch_detects_active_directml_session(self) -> None:

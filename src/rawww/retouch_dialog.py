@@ -339,9 +339,9 @@ class BatchRetouchDialog(QDialog):
         self.tone = self._slider(skin, _("Выравнивание тона"), "retouch/tone_strength", 50)
         self.matte = self._slider(skin, _("Матирование"), "retouch/matte_strength", 0)
         self.dodge = self._slider(skin, _("Dodge & Burn"), "retouch/dodge_burn", 0)
-        # Отдельный выключатель нейроретуши не нужен: ноль на ползунке и есть
-        # выключенный этап, а воркер тогда не считает его вовсе.
-        self.neural_strength = self._slider(skin, _("Нейроретушь"), "retouch/neural_strength", 50)
+        # Отдельный выключатель «Дефектов кожи» (Retouch4me Heal) не нужен:
+        # ноль на ползунке и есть выключенный этап, воркер тогда его не запускает.
+        self.heal_strength = self._slider(skin, _("Дефекты кожи"), "retouch/heal_strength", 100)
 
         colour = self._group(inner, _("ЦВЕТ"))
         self.brightness = self._slider(colour, _("Яркость"), "retouch/brightness", 0, minimum=-100)
@@ -501,8 +501,7 @@ class BatchRetouchDialog(QDialog):
             "tone_strength": self.tone.value() / 100,
             "matte_strength": self.matte.value() / 100,
             "dodge_burn": self.dodge.value() / 100,
-            "neural_retouch": self.neural_strength.value() > 0,
-            "neural_strength": self.neural_strength.value() / 100,
+            "heal_strength": self.heal_strength.value() / 100,
             "brightness": self.brightness.value() / 100,
             "contrast": self.contrast.value() / 100,
             "saturation": self.saturation.value() / 100,

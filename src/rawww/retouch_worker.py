@@ -5,8 +5,9 @@
 
 Пакет запускается одноразовым процессом и завершается сам. Предпросмотр же
 живёт вместе с окном: процесс читает задачи построчно и держит распакованный
-кадр с масками кожи, поэтому движение ползунка пересчитывает только цветовые
-этапы, а не декодирование, сегментацию и разбор лица заново.
+кадр, маски кожи и кэш слоёв этапов, поэтому движение ползунка меняет только
+прозрачность/смешивание готовых слоёв, а не декодирование, сегментацию,
+разбор лица и инференс моделей заново.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import argparse
 import base64
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import ctypes
-from dataclasses import replace
 import gc
 import json
 import os
@@ -29,6 +29,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .imaging import RAW_EXTENSIONS, _rawpy, decode_original_pixels, decode_pixels, read_export_metadata
+from .retouch_models import RetouchCache
 from .retouch_pipeline import MASK_SIDE, RetouchSettings, SkinMasks, SkinRetoucher, crop_masks
 from .runtime_paths import data_path
 
@@ -116,6 +117,7 @@ class _Frame:
         self.origin = origin
         self.full_size = full_size
         self.masks: SkinMasks | None = None
+        self.cache = RetouchCache()
         self.sent_before = False
 
 
@@ -140,16 +142,15 @@ class _Preview:
             frame.masks = self._masks(source, frame, region)
         if stale():
             return
-        base = self._retoucher.retouch_skin(frame.rgb, replace(settings, neural_retouch=False), frame.masks)
-        # Цветовой результат уходит на экран сразу: нейроретушь на кадре превью
-        # стоит в разы больше, а ждать её, чтобы увидеть тон, незачем.
-        self._send(frame, self._retoucher.finish(base, settings), exact=not settings.neural_retouch)
-        if not settings.neural_retouch or stale():
+        # Слои этапов считаются один раз на кадр/базис Heal и лежат в
+        # frame.cache: движение ползунков меняет только прозрачность готовых
+        # слоёв, без повторного инференса моделей.
+        result = self._retoucher.retouch_skin(
+            frame.rgb, settings, frame.masks, cache=frame.cache, stale=stale
+        )
+        if result is None or stale():
             return
-        # Нейроретушь ложится на кадр до цвета и таблицы, иначе точный
-        # предпросмотр отличался бы от результата пакета порядком этапов.
-        exact = self._retoucher.neural_retouch(base, frame.masks.skin, settings.neural_strength)
-        self._send(frame, self._retoucher.finish(exact, settings), exact=True)
+        self._send(frame, self._retoucher.finish(result, settings), exact=True)
 
     def _masks(self, source: Path, frame: _Frame, region: tuple[int, int, int, int] | None) -> SkinMasks:
         """Даёт маски кадра, а для кропа 100 % — вырезку из масок целого снимка.
@@ -292,12 +293,11 @@ def _frame_workers(
 ) -> int:
     """Сколько кадров пакета считается одновременно.
 
-    Нейроретушь занимает все ядра плитками, а декодирование, матирование,
-    выравнивание тона, D&B, LUT и запись JPEG живут в одном потоке и на
-    многоядерной машине занимают одно ядро из десятка. Соседние кадры занимают
-    эти простои: пока один считает цвет, другой кормит общий пул плиток. Без
-    нейроретуши ни один этап по ядрам не растёт, и единственный способ занять
-    процессор целиком — считать кадров столько, сколько ядер.
+    Модельные этапы используют потоки ONNX Runtime, а декодирование,
+    смешивание слоёв, LUT и запись JPEG идут в одном потоке и на многоядерной
+    машине оставляют ядра незанятыми. Соседние кадры заполняют эти простои;
+    при выключенных этапах кожи ни один оставшийся шаг по ядрам не растёт, и
+    кадров берётся столько, сколько ядер.
 
     Потолок ставит память, а не ядра, и мерится она мегапикселями конкретного
     пакета, а не абстрактным «кадром»: замер даёт около 300 МБ на кадр в
@@ -313,17 +313,16 @@ def _frame_workers(
     by_memory = int(max(memory_gb - 2.0, per_frame_gb) / per_frame_gb)
     if gpu:
         # GPU-вызовы сериализованы между моделями; два кадра перекрывают
-        # декодирование, цветовые этапы и запись без лишнего давления на память.
+        # декодирование, смешивание слоёв и запись без лишнего давления на память.
         return max(1, min(2, by_memory))
     if not neural:
         return max(1, min(6, cpus, by_memory))
-    if cpus < 4:
-        # Двухядерной машине параллельные кадры дают только расход памяти:
-        # плитки нейроретуши и так выбирают всё, что есть.
+    if cpus < 6:
+        # Малому числу логических ядер параллельные кадры дают только расход памяти.
         return 1
-    # С нейроретушью параллельные кадры закрывают только простои
-    # однопоточных этапов, поэтому их число растёт с ядрами медленно.
-    by_cpu = 2 if cpus < 9 else min(6, cpus // 3)
+    # Кадр модельных этапов уже занимает до четырёх потоков ONNX Runtime,
+    # поэтому соседние кадры делят логические ядра, а не удваивают их число.
+    by_cpu = 2 if cpus < 9 else min(6, max(2, cpus // 4))
     return max(1, min(6, by_cpu, by_memory))
 
 
@@ -336,8 +335,9 @@ def _batch(
     """Считает пакет конвейером из нескольких кадров в работе.
 
     Потоки, а не процессы: сессии ONNX потокобезопасны, а декодирование,
-    numpy-этапы и кодирование JPEG отпускают GIL. Отдельные процессы пришлось
-    бы грузить тремя моделями каждый, и они же поделили бы ядра между собой.
+    numpy-этапы и кодирование JPEG отпускают GIL. Отдельные процессы грузили бы
+    полный набор моделей каждый и в замере дали лишь около 10% выигрыша при
+    кратном росте памяти.
 
     Остановка и пауза срабатывают на границе подачи нового кадра: кадры в
     работе дописываются, иначе в папке остался бы недописанный ``.tmp``.
@@ -386,10 +386,15 @@ def _batch(
             _event("error", message=f"{Path(task['source']).name}: {exc}")
 
     workers = _frame_workers(
-        neural=bool(settings.neural_retouch and settings.neural_strength > 0),
+        neural=bool(
+            settings.heal_strength > 0
+            or settings.tone_strength > 0
+            or settings.matte_strength > 0
+            or settings.dodge_burn > 0
+        ),
         megapixels=_batch_megapixels(tasks),
         gpu=any(getattr(getattr(retoucher, name, None), "gpu", False)
-                for name in ("_segmenter", "_face_parser", "_retoucher_session")),
+                for name in ("_segmenter", "_face_parser")),
     )
     stopped = False
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="retouch-frame") as executor:

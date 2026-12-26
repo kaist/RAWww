@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-10-15 23:28+0300\n"
+"POT-Creation-Date: 2026-12-26 21:24+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: en\n"
@@ -138,6 +138,9 @@ msgstr "Add face to set"
 
 msgid "Стоп"
 msgstr "Stop"
+
+msgid "Не удалось воспроизвести видео."
+msgstr "Could not play the video."
 
 msgid "Снять все метки"
 msgstr "Clear all marks"
@@ -564,10 +567,6 @@ msgstr "Move the selected Yandex Disk items to the trash?"
 
 msgid "Папка назначения"
 msgstr "Destination folder"
-
-#, python-brace-format
-msgid "Файл уже существует: {path}"
-msgstr "File already exists: {path}"
 
 msgid "Перемещение из Яндекс.Диска"
 msgstr "Moving from Yandex Disk"
@@ -2068,8 +2067,9 @@ msgstr "Mattifying"
 msgid "Dodge & Burn"
 msgstr "Dodge & Burn"
 
-msgid "Нейроретушь"
-msgstr "Neural retouch"
+#, fuzzy
+msgid "Дефекты кожи"
+msgstr "Skin defects"
 
 msgid "ЦВЕТ"
 msgstr "COLOR"
@@ -2511,10 +2511,9 @@ msgstr "Controlka: RAW and JPG photos"
 msgid "Быстрый просмотр и отбор RAW и JPG"
 msgstr "Fast RAW and JPG viewing and culling"
 
-
-#: src/rawww/app.py
-msgid "Не удалось воспроизвести видео."
-msgstr "Could not play the video."
+#, python-brace-format
+msgid "Файл уже существует: {path}"
+msgstr "File already exists: {path}"
 
 #~ msgid "Готовится предпросмотр…"
 #~ msgstr "Preparing preview…"
@@ -2640,3 +2639,6 @@ msgstr "Could not play the video."
 
 #~ msgid "Чтение превью: {done}/{total}"
 #~ msgstr "Reading previews: {done}/{total}"
+
+#~ msgid "Нейроретушь"
+#~ msgstr "Neural retouch"

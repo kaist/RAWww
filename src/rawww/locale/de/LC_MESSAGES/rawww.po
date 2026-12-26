@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-10-15 23:28+0300\n"
+"POT-Creation-Date: 2026-12-26 21:24+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: de\n"
@@ -138,6 +138,9 @@ msgstr "Gesicht zum Set hinzufügen"
 
 msgid "Стоп"
 msgstr "Stopp"
+
+msgid "Не удалось воспроизвести видео."
+msgstr "Das Video konnte nicht wiedergegeben werden."
 
 msgid "Снять все метки"
 msgstr "Alle Markierungen entfernen"
@@ -567,10 +570,6 @@ msgstr "Ausgewählte Yandex-Disk-Objekte in den Papierkorb verschieben?"
 
 msgid "Папка назначения"
 msgstr "Zielordner"
-
-#, python-brace-format
-msgid "Файл уже существует: {path}"
-msgstr "Datei existiert bereits: {path}"
 
 msgid "Перемещение из Яндекс.Диска"
 msgstr "Von Yandex Disk verschieben"
@@ -2098,8 +2097,9 @@ msgstr "Mattierung"
 msgid "Dodge & Burn"
 msgstr "Dodge & Burn"
 
-msgid "Нейроретушь"
-msgstr "Neuro-Retusche"
+#, fuzzy
+msgid "Дефекты кожи"
+msgstr "Hautunreinheiten"
 
 msgid "ЦВЕТ"
 msgstr "FARBE"
@@ -2545,10 +2545,9 @@ msgstr "Controlka: RAW- und JPG-Fotos"
 msgid "Быстрый просмотр и отбор RAW и JPG"
 msgstr "Schnelle Sichtung und Auswahl von RAW- und JPG-Fotos"
 
-
-#: src/rawww/app.py
-msgid "Не удалось воспроизвести видео."
-msgstr "Das Video konnte nicht wiedergegeben werden."
+#, python-brace-format
+msgid "Файл уже существует: {path}"
+msgstr "Datei existiert bereits: {path}"
 
 #~ msgid "Готовится предпросмотр…"
 #~ msgstr "Vorschau wird erstellt…"
@@ -2676,3 +2675,6 @@ msgstr "Das Video konnte nicht wiedergegeben werden."
 
 #~ msgid "Чтение превью: {done}/{total}"
 #~ msgstr "Vorschauen werden gelesen: {done}/{total}"
+
+#~ msgid "Нейроретушь"
+#~ msgstr "Neuro-Retusche"

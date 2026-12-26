@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-10-16 00:31+0300\n"
+"POT-Creation-Date: 2026-12-26 21:24+0300\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -555,10 +555,6 @@ msgid "Переместить выбранные объекты Яндекс.Д�
 msgstr ""
 
 msgid "Папка назначения"
-msgstr ""
-
-#, python-brace-format
-msgid "Файл уже существует: {path}"
 msgstr ""
 
 msgid "Перемещение из Яндекс.Диска"
@@ -1971,7 +1967,7 @@ msgstr ""
 msgid "Dodge & Burn"
 msgstr ""
 
-msgid "Нейроретушь"
+msgid "Дефекты кожи"
 msgstr ""
 
 msgid "ЦВЕТ"
@@ -2408,5 +2404,9 @@ msgid "Контролька: фотографии RAW и JPG"
 msgstr ""
 
 msgid "Быстрый просмотр и отбор RAW и JPG"
+msgstr ""
+
+#, python-brace-format
+msgid "Файл уже существует: {path}"
 msgstr ""
 

@@ -26,7 +26,11 @@ MODELS = {
     "face_landmarks": data_path("models") / "insightface/models/buffalo_s_shotsync/2d106det.onnx",
     "skin_segmenter": data_path("models") / "retouch/selfie_multiclass_256x256.onnx",
     "face_parser": data_path("models") / "retouch/face_parsing_resnet18.onnx",
-    "neural_retouch": data_path("models") / "retouch/opt.onnx",
+    "heal_det": data_path("models") / "retouch/retouch_heal_det.ort",
+    "heal_inpaint": data_path("models") / "retouch/retouch_heal_inpaint.ort",
+    "skin_tone": data_path("models") / "retouch/retouch_skintone.ort",
+    "mattifier": data_path("models") / "retouch/retouch_mattifier.ort",
+    "dodge_burn": data_path("models") / "retouch/retouch_dodgeburn.ort",
 }
 
 
@@ -53,6 +57,10 @@ def _feeds(session, name: str) -> dict[str, np.ndarray]:
         shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in item.shape]
         if name == "face_detector":
             shape[-2:] = [640, 640]
+        if name in {"heal_det", "skin_tone", "mattifier", "dodge_burn"}:
+            shape = [1, 3, 512, 512]
+        if name == "heal_inpaint":
+            shape = [1, 3, 128, 128] if "mask" not in item.name.lower() else [1, 1, 128, 128]
         if "mask" in item.name.lower():
             value = np.zeros(shape, dtype=np.float32)
             value[..., shape[-2] // 3:2 * shape[-2] // 3,
