@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-26 21:24+0300\n"
+"POT-Creation-Date: 2026-12-27 15:59+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: de\n"
@@ -2088,6 +2088,9 @@ msgstr ""
 msgid "РЕТУШЬ КОЖИ"
 msgstr "HAUTRETUSCHE"
 
+msgid "Разделять по полу"
+msgstr "Nach Geschlecht trennen"
+
 msgid "Выравнивание тона"
 msgstr "Tonausgleich"
 
@@ -2100,6 +2103,9 @@ msgstr "Dodge & Burn"
 #, fuzzy
 msgid "Дефекты кожи"
 msgstr "Hautunreinheiten"
+
+msgid "Все лица"
+msgstr "Alle Gesichter"
 
 msgid "ЦВЕТ"
 msgstr "FARBE"
@@ -2136,6 +2142,12 @@ msgstr "Pixelgenau"
 
 msgid "Шторка сравнения: слева оригинал, справа результат"
 msgstr "Vergleichsvorhang: links das Original, rechts das Ergebnis"
+
+msgid "Мужчины"
+msgstr "Männer"
+
+msgid "Женщины"
+msgstr "Frauen"
 
 msgid "Вписать в окно"
 msgstr "Ins Fenster einpassen"
@@ -2678,3 +2690,4 @@ msgstr "Datei existiert bereits: {path}"
 
 #~ msgid "Нейроретушь"
 #~ msgstr "Neuro-Retusche"
+

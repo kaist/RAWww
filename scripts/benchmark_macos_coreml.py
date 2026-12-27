@@ -31,6 +31,7 @@ MODELS = {
     "skin_tone": data_path("models") / "retouch/retouch_skintone.ort",
     "mattifier": data_path("models") / "retouch/retouch_mattifier.ort",
     "dodge_burn": data_path("models") / "retouch/retouch_dodgeburn.ort",
+    "gender": data_path("models") / "retouch/retouch_gender.ort",
 }
 
 

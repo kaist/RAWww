@@ -11401,8 +11401,8 @@ class Workspace(QMainWindow):
         content = QWidget(menu)
         content.setObjectName("toolbarPopupContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(14, 12, 14, 14)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(9)
 
         title = QLabel(_("Утилиты"))
         title.setObjectName("toolbarPopupTitle")
@@ -11410,7 +11410,7 @@ class Workspace(QMainWindow):
         hint = QLabel(_("Инструменты для пакетной работы с файлами."))
         hint.setObjectName("toolbarPopupHint")
         hint.setWordWrap(True)
-        hint.setFixedWidth(270)
+        hint.setFixedWidth(300)
         layout.addWidget(hint)
         for label, icon, callback in (
             (_("Групповое переименование"), "edit", self._show_batch_rename_dialog),
@@ -11420,9 +11420,10 @@ class Workspace(QMainWindow):
             (_("Пакетный редактор"), "eraser", self._show_inpaint_dialog),
         ):
             button = QPushButton(label)
-            button.setObjectName("toolbarPopupUtilityButton")
-            button.setIcon(_fomantic_icon(icon, 16, "#ededed"))
-            button.setIconSize(QSize(16, 16))
+            button.setObjectName("toolbarPopupUtilitiesButton")
+            button.setIcon(_fomantic_icon(icon, 22, "#ededed"))
+            button.setIconSize(QSize(22, 22))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             if callback is None:
                 button.setEnabled(False)
                 button.setToolTip(_("Пока не реализовано"))

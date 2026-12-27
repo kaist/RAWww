@@ -122,10 +122,24 @@ class _StubRetoucher:
         self.mask_calls = 0
         self.process_calls = 0
         self.finish_calls = 0
+        self.ensure_gender_calls = 0
+        self.include_gender_flags: list[bool] = []
 
-    def skin_masks(self, rgb: np.ndarray) -> SkinMasks:
+    def skin_masks(self, rgb: np.ndarray, *, include_gender: bool = False) -> SkinMasks:
         self.mask_calls += 1
-        return SkinMasks(np.full(rgb.shape[:2], 255, dtype=np.uint8), None, 100.0)
+        self.include_gender_flags.append(include_gender)
+        return SkinMasks(
+            np.full(rgb.shape[:2], 255, dtype=np.uint8), None, 100.0,
+            gender_ready=include_gender,
+        )
+
+    def ensure_gender_masks(self, rgb: np.ndarray, masks: SkinMasks) -> SkinMasks:
+        self.ensure_gender_calls += 1
+        zeros = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        return SkinMasks(
+            masks.skin, masks.face_area, masks.face_scale, masks.faces,
+            zeros, zeros, (), True,
+        )
 
     def retouch_skin(
         self,
@@ -188,6 +202,148 @@ class RegionMaskTests(unittest.TestCase):
         self.assertEqual(full_size, (100, 80))
 
 
+class GenderSplitDialogTests(unittest.TestCase):
+    """Чекбокс «Разделять по полу», вкладки и наследование «Все лица»."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_tabs_inherit_override_and_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.jpg"
+            photo.write_bytes(b"placeholder")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            dialog = BatchRetouchDialog([photo], photo, settings)
+            try:
+                self.assertFalse(dialog.split_gender.isChecked())
+                self.assertTrue(dialog.gender_tabs.tabBar().isHidden())
+                self.assertEqual(
+                    [dialog.gender_tabs.tabText(index) for index in range(dialog.gender_tabs.count())],
+                    ["Все лица", "Мужчины", "Женщины"],
+                )
+                self.assertFalse(dialog._options()["split_gender"])
+
+                dialog.split_gender.setChecked(True)
+                self.assertFalse(dialog.gender_tabs.tabBar().isHidden())
+                options = dialog._options()
+                self.assertTrue(options["split_gender"])
+                self.assertEqual(options["male_overrides"], {})
+                self.assertEqual(options["female_overrides"], {})
+
+                dialog.tone.setValue(30)
+                self.assertEqual(dialog._gender_sliders["male"]["tone_strength"].value(), 30)
+                self.assertEqual(dialog._gender_sliders["female"]["tone_strength"].value(), 30)
+
+                dialog._gender_sliders["male"]["tone_strength"].setValue(70)
+                options = dialog._options()
+                self.assertAlmostEqual(options["tone_strength"], .3)
+                self.assertEqual(options["male_overrides"], {"tone_strength": .7})
+                self.assertEqual(options["female_overrides"], {})
+
+                # «Все лица» меняет только не переопределённый женский ползунок,
+                # а закреплённое мужское значение остаётся прежним.
+                dialog.tone.setValue(40)
+                self.assertEqual(dialog._gender_sliders["male"]["tone_strength"].value(), 70)
+                self.assertEqual(dialog._gender_sliders["female"]["tone_strength"].value(), 40)
+                self.assertEqual(dialog._gender_labels["male"]["tone_strength"].text(), "70 %")
+                self.assertEqual(dialog._gender_labels["female"]["tone_strength"].text(), "40 %")
+            finally:
+                dialog._closed = True
+                dialog.close()
+
+            reopened = BatchRetouchDialog([photo], photo, settings)
+            try:
+                self.assertTrue(reopened.split_gender.isChecked())
+                self.assertFalse(reopened.gender_tabs.tabBar().isHidden())
+                self.assertEqual(reopened.tone.value(), 40)
+                self.assertEqual(reopened._gender_sliders["male"]["tone_strength"].value(), 70)
+                self.assertEqual(reopened._gender_sliders["female"]["tone_strength"].value(), 40)
+                options = reopened._options()
+                self.assertEqual(options["male_overrides"], {"tone_strength": .7})
+                self.assertEqual(options["female_overrides"], {})
+            finally:
+                reopened._closed = True
+                reopened.close()
+
+
+class BatchWorkerReuseTests(unittest.TestCase):
+    """Пакет переиспользует живой процесс предпросмотра вместо перезапуска."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_batch_takes_live_preview_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.jpg"
+            photo.write_bytes(b"placeholder")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            dialog = BatchRetouchDialog([photo], photo, settings)
+            fake = mock.Mock()
+            fake.state.return_value = QProcess.ProcessState.Running
+            dialog._preview_process = fake
+            dialog._pending_previews = 2
+            dialog._streams["preview"] = b"partial-preview"
+            try:
+                with mock.patch.object(dialog, "_start_worker") as start_worker, \
+                     mock.patch.object(dialog, "_stop_preview_process") as stop_preview, \
+                     mock.patch.object(dialog, "_send") as send, \
+                     mock.patch("rawww.retouch_dialog.utility_progress_hub", return_value=mock.Mock()), \
+                     mock.patch.object(dialog.preview, "set_loading"):
+                    dialog._start_batch()
+                self.assertIs(dialog._batch_process, fake)
+                self.assertIsNone(dialog._preview_process)
+                self.assertEqual(dialog._pending_previews, 0)
+                self.assertEqual(dialog._streams["preview"], b"")
+                start_worker.assert_not_called()
+                stop_preview.assert_not_called()
+                self.assertIs(send.call_args.args[0], fake)
+                job = send.call_args.args[1]
+                self.assertFalse(job["preview"])
+                self.assertEqual(len(job["tasks"]), 1)
+            finally:
+                dialog._batch_running = False
+                dialog._closed = True
+                dialog.close()
+
+
+class PreviewZoomButtonTests(unittest.TestCase):
+    """Кнопка масштаба одна и переключает вид, не пропадая в 100 %."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_zoom_button_toggles_and_stays_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.jpg"
+            photo.write_bytes(b"placeholder")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            dialog = BatchRetouchDialog([photo], photo, settings)
+            try:
+                self.assertFalse(dialog.zoom_button.isHidden())
+                fit_tooltip = dialog.zoom_button.toolTip()
+                self.assertTrue(fit_tooltip)
+                dialog._set_preview_mode(False)
+                self.assertFalse(dialog._fit)
+                self.assertFalse(dialog.zoom_button.isHidden())
+                self.assertNotEqual(dialog.zoom_button.toolTip(), fit_tooltip)
+                # При 100 % плашка остаётся внутри QGraphicsView и не уезжает
+                # вместе с прокручиваемым viewport за край окна.
+                self.assertIs(dialog._preview_overlay.parentWidget(), dialog.preview)
+                self.assertGreaterEqual(dialog._preview_overlay.geometry().left(), 0)
+                self.assertGreaterEqual(dialog._preview_overlay.geometry().top(), 0)
+                dialog._set_preview_mode(True)
+                self.assertTrue(dialog._fit)
+                self.assertEqual(dialog.zoom_button.toolTip(), fit_tooltip)
+                self.assertFalse(dialog.zoom_button.isHidden())
+            finally:
+                dialog._preview_timer.stop()
+                dialog._closed = True
+                dialog.close()
+
+
 class PreviewRegionBoundsTests(unittest.TestCase):
     """Прямоугольник запроса предпросмотра всегда лежит внутри размера фото."""
 
@@ -241,6 +397,25 @@ class PreviewWorkerTests(unittest.TestCase):
         self.assertEqual(self.retoucher.mask_calls, 1)
         self.assertEqual(self.retoucher.process_calls, 2)
 
+    def test_gender_is_computed_only_when_split_is_enabled(self) -> None:
+        self._prepare_frame()
+        self._run(RetouchSettings(tone_strength=0.0, heal_strength=0.0))
+        self.assertEqual(self.retoucher.include_gender_flags, [False])
+        self.assertEqual(self.retoucher.ensure_gender_calls, 0)
+        self.assertFalse(self.preview._frame.masks.gender_ready)
+
+        self._run(RetouchSettings(
+            tone_strength=0.0, heal_strength=0.0, split_gender=True,
+        ))
+        self.assertEqual(self.retoucher.ensure_gender_calls, 1)
+        self.assertTrue(self.preview._frame.masks.gender_ready)
+
+        self._run(RetouchSettings(
+            tone_strength=0.0, heal_strength=0.0, split_gender=True,
+        ))
+        self.assertEqual(self.retoucher.ensure_gender_calls, 1)
+        self.assertEqual(self.retoucher.mask_calls, 1)
+
     def test_original_is_sent_once_per_frame(self) -> None:
         self._prepare_frame()
         first = self._run(RetouchSettings(tone_strength=0.0, heal_strength=0.0))
@@ -275,6 +450,49 @@ class PreviewWorkerTests(unittest.TestCase):
 
 class WorkerStreamTests(unittest.TestCase):
     """Задача, пришедшая вместе с концом потока, обязана быть выполнена."""
+
+    def test_batch_reuses_preview_retoucher_in_same_process(self) -> None:
+        """Пакет после предпросмотра не создаёт новый SkinRetoucher."""
+        from rawww import retouch_worker
+
+        incoming: queue.Queue = queue.Queue()
+        preview_job = {
+            "settings": {"tone_strength": 0.0, "heal_strength": 0.0},
+            "tasks": [{"source": "p.jpg"}],
+            "preview": True,
+        }
+        batch_job = {
+            "settings": {"tone_strength": 0.0, "heal_strength": 0.0},
+            "tasks": [{"source": "a.jpg", "target": "b.jpg", "max_side": None}],
+            "preview": False,
+        }
+        incoming.put(preview_job)
+
+        created: list[object] = []
+        batches: list[tuple[object, list[dict]]] = []
+
+        class _PreviewStub:
+            def run(self, task, settings, stale) -> None:
+                incoming.put(batch_job)
+
+        def make_retoucher(path):
+            retoucher = object()
+            created.append(retoucher)
+            return retoucher
+
+        capture = _Capture()
+        with mock.patch.object(retouch_worker, "_jobs", side_effect=lambda _control: incoming), \
+             mock.patch.object(retouch_worker, "SkinRetoucher", side_effect=make_retoucher), \
+             mock.patch.object(retouch_worker, "_Preview", side_effect=lambda _r: _PreviewStub()), \
+             mock.patch.object(retouch_worker, "_batch", side_effect=lambda r, tasks, s, control: batches.append((r, tasks))), \
+             redirect_stdout(capture):
+            code = retouch_worker.main(["--stdin"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(batches, [(created[0], batch_job["tasks"])])
+        events = [event.get("event") for event in capture.events()]
+        self.assertGreaterEqual(events.count("finished"), 2)
 
     def test_skipped_preview_is_still_reported(self) -> None:
         """За схлопнутую задачу нужен ответ: по ним интерфейс гасит спиннер."""
@@ -435,6 +653,23 @@ class BatchPipelineTests(unittest.TestCase):
             )
             retouch_worker._batch(object(), [], RetouchSettings(heal_strength=.5))
         self.assertEqual(asked, [False, True])
+
+    def test_batch_treats_gender_only_override_as_neural(self) -> None:
+        """Нулевые «Все лица» с ненулевым полом — модели этапов нужны."""
+        from rawww import retouch_worker
+
+        asked: list[bool] = []
+        settings = RetouchSettings(
+            tone_strength=0, matte_strength=0, dodge_burn=0, heal_strength=0,
+            split_gender=True, male_overrides={"tone_strength": .5},
+        )
+        with mock.patch.object(
+            retouch_worker,
+            "_frame_workers",
+            lambda cpus=None, neural=True, **kwargs: asked.append(neural) or 1,
+        ):
+            retouch_worker._batch(object(), [], settings)
+        self.assertEqual(asked, [True])
 
     def test_batch_detects_active_directml_session(self) -> None:
         """Лимит кадров зависит от реально запущенной GPU-сессии."""

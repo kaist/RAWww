@@ -20,10 +20,13 @@ import numpy as np
 
 from rawww import retouch_pipeline
 from rawww.retouch_core_math import (
+    StrengthField,
     blend_heal,
     components,
     inverse_soft_light,
     skin_region,
+    stage_active,
+    stage_strengths,
     work_size,
 )
 from rawww.retouch_models import (
@@ -36,12 +39,15 @@ from rawww.retouch_models import (
     apply_dodge_burn_mask,
     apply_skin_tone_layer,
     blend_mattifier,
+    classify_gender,
+    gender_input,
 )
 from rawww.retouch_pipeline import (
     RetouchSettings,
     SkinMasks,
     adjust_colour,
     apply_lut,
+    build_gender_masks,
     load_cube_lut,
 )
 
@@ -170,6 +176,144 @@ class MaskCropTest(unittest.TestCase):
         )
         cropped = retouch_pipeline.crop_masks(masks, (20.0, 20.0, 70.0, 70.0), (100, 100))
         self.assertEqual(cropped.faces, ((20.0, 40.0, 100.0, 140.0),))
+
+    def test_crop_masks_keeps_gender_masks_and_genders(self) -> None:
+        male = np.zeros((100, 100), dtype=np.uint8)
+        female = np.zeros((100, 100), dtype=np.uint8)
+        male[20:40, 20:40] = 255
+        female[60:80, 60:80] = 255
+        masks = SkinMasks(
+            np.full((100, 100), 255, dtype=np.uint8), None, 40.0,
+            ((30.0, 40.0, 70.0, 90.0),), male, female, ("male",),
+        )
+        cropped = retouch_pipeline.crop_masks(masks, (20.0, 20.0, 70.0, 70.0), (100, 100))
+        self.assertEqual(cropped.face_genders, ("male",))
+        self.assertIsNotNone(cropped.male_mask)
+        self.assertIsNotNone(cropped.female_mask)
+        self.assertEqual(int(cropped.male_mask[10, 10]), 255)
+        self.assertEqual(int(cropped.male_mask[50, 50]), 0)
+        self.assertEqual(int(cropped.female_mask[50, 50]), 0)
+        self.assertEqual(int(cropped.female_mask[90, 90]), 255)
+
+
+class GenderStrengthTest(unittest.TestCase):
+    """Раздельная ретушь по полу: наследование, формула и маски Arams."""
+
+    def test_missing_gender_override_inherits_all_faces(self) -> None:
+        settings = RetouchSettings(
+            tone_strength=.4, split_gender=True,
+            male_overrides={"tone_strength": .8},
+        )
+        self.assertEqual(stage_strengths(settings, "tone_strength"), (.4, .8, .4))
+        self.assertEqual(stage_strengths(settings, "heal_strength"), (1.0, 1.0, 1.0))
+        disabled = RetouchSettings(
+            tone_strength=.4, split_gender=False,
+            male_overrides={"tone_strength": .8},
+        )
+        self.assertEqual(stage_strengths(disabled, "tone_strength"), (.4, .4, .4))
+
+    def test_stage_is_active_when_only_gender_override_is_set(self) -> None:
+        settings = RetouchSettings(
+            tone_strength=0, matte_strength=0, dodge_burn=0, heal_strength=0,
+            split_gender=True, female_overrides={"heal_strength": 1.0},
+        )
+        self.assertTrue(stage_active(settings, "heal_strength"))
+        self.assertFalse(stage_active(settings, "tone_strength"))
+
+    def test_strength_field_follows_arams_gender_weights(self) -> None:
+        male = np.array([[255, 0, 255, 102, 0]], dtype=np.uint8)
+        female = np.array([[0, 255, 255, 102, 0]], dtype=np.uint8)
+        field = StrengthField(.4, .8, .2, male, female)
+        weights = field.rows(0, 1)
+        np.testing.assert_allclose(weights, [[.8, .2, .5, .48, .4]], atol=1e-5)
+        np.testing.assert_allclose(
+            StrengthField(.5, .5, .5, male, female).rows(0, 1), .5,
+        )
+
+    def test_heal_and_other_layers_accept_gender_strength(self) -> None:
+        male = np.array([[255, 0]], dtype=np.uint8)
+        female = np.array([[0, 255]], dtype=np.uint8)
+        field = StrengthField(0.0, 1.0, .5, male, female)
+        healed = np.full((1, 2, 3), 200, dtype=np.uint8)
+        target = np.full((1, 2, 3), 100, dtype=np.uint8)
+        mask = np.full((1, 2), 255, dtype=np.uint8)
+        blend_heal(target, healed, mask, field)
+        self.assertEqual(target[0, 0].tolist(), [200, 200, 200])
+        self.assertEqual(target[0, 1].tolist(), [150, 150, 150])
+
+        matte_target = np.full((1, 2, 3), 200, dtype=np.uint8)
+        matte_layer = MattifierLayer(
+            np.full((1, 2, 3), 150, dtype=np.uint8),
+            np.full((1, 2), 255, dtype=np.uint8),
+        )
+        blend_mattifier(matte_target, matte_layer, field)
+        self.assertEqual(matte_target[0, 0].tolist(), [150, 150, 150])
+        self.assertEqual(matte_target[0, 1].tolist(), [175, 175, 175])
+
+        dodge_target = np.full((1, 2, 3), 128, dtype=np.uint8)
+        dodge_field = StrengthField(0.0, 0.0, 1.0, male, female)
+        apply_dodge_burn_mask(
+            dodge_target, DodgeBurnLayer(1, 1, np.full((1, 1), .5, dtype=np.float32)),
+            dodge_field, np.ones((1, 2), dtype=np.uint8) * 255,
+        )
+        self.assertEqual(dodge_target[0, 0].tolist(), [128, 128, 128])
+        self.assertGreater(int(dodge_target[0, 1, 0]), 128)
+
+        tone_target = np.full((1, 2, 3), 64, dtype=np.uint8)
+        tone_layer = SkinToneLayer(1, 1, np.full((1, 1, 3), .5, dtype=np.float32))
+        apply_skin_tone_layer(tone_target, tone_layer, field, np.ones((1, 2), dtype=np.uint8) * 255)
+        self.assertGreater(int(tone_target[0, 0, 0]), int(tone_target[0, 1, 0]))
+        self.assertGreater(int(tone_target[0, 1, 0]), 64)
+
+    def test_gender_masks_match_arams_radial_geometry(self) -> None:
+        male, female = build_gender_masks((200, 200), [
+            ((50.0, 50.0, 100.0, 100.0), "male"),
+            ((120.0, 120.0, 160.0, 160.0), "female"),
+            ((10.0, 10.0, 40.0, 40.0), "unknown"),
+        ])
+        self.assertEqual(int(male[75, 75]), 255)
+        self.assertEqual(int(male[75, 110]), 113)
+        self.assertEqual(int(male[75, 115]), 0)
+        self.assertEqual(int(female[140, 140]), 255)
+        self.assertEqual(int(male[25, 25]), 0)
+        self.assertEqual(int(female[25, 25]), 0)
+        self.assertEqual(int(male[140, 140]), 0)
+
+    def test_gender_input_keeps_rgb_0_255_and_pads_black(self) -> None:
+        rgb = np.full((100, 100, 3), 200, dtype=np.uint8)
+        tensor = gender_input(rgb, (40.0, 40.0, 60.0, 60.0))
+        self.assertEqual(tensor.shape, (96, 96, 3))
+        self.assertEqual(tensor.dtype, np.float32)
+        self.assertGreater(float(tensor.mean()), 150.0)
+        self.assertLessEqual(float(tensor.max()), 200.0)
+        padded = gender_input(rgb, (0.0, 0.0, 40.0, 40.0))
+        self.assertEqual(float(padded[0, 0, 0]), 0.0)
+
+    def test_classify_gender_uses_second_logit_and_falls_back(self) -> None:
+        class _Runner:
+            def __init__(self, scores=None, error=False):
+                self.scores = scores
+                self.error = error
+                self.calls: list[tuple[str, np.ndarray]] = []
+
+            def run_image(self, key, tensor):
+                self.calls.append((key, tensor))
+                if self.error:
+                    raise RuntimeError("model failed")
+                return [np.asarray(self.scores, dtype=np.float32).reshape(1, 3)]
+
+        rgb = np.full((48, 48, 3), 180, dtype=np.uint8)
+        male = _Runner([0.2, 0.9, 0.3])
+        self.assertEqual(classify_gender(male, rgb, (12.0, 12.0, 36.0, 36.0)), "male")
+        key, tensor = male.calls[0]
+        self.assertEqual(key, "gender")
+        self.assertEqual(tensor.shape, (1, 96, 96, 3))
+        self.assertEqual(tensor.dtype, np.float32)
+        self.assertGreater(float(tensor.max()), 100.0)
+        female = _Runner([0.9, 0.2, 0.3])
+        self.assertEqual(classify_gender(female, rgb, (12.0, 12.0, 36.0, 36.0)), "female")
+        self.assertEqual(classify_gender(_Runner(error=True), rgb, (12.0, 12.0, 36.0, 36.0)), "unknown")
+        self.assertEqual(classify_gender(_Runner([0.9, 0.2, 0.3]), rgb, (12.0, 12.0, 12.0, 12.0)), "unknown")
 
 
 class LayerMathTest(unittest.TestCase):
@@ -391,6 +535,10 @@ class ModelFilesTest(unittest.TestCase):
         retoucher = retouch_pipeline.SkinRetoucher(models)
         self.assertEqual(retoucher._runner._sessions, {})
         self.assertEqual(retoucher._runner._inpaint_sessions, None)
+        gender_path = models / "retouch_gender.ort"
+        self.assertEqual(gender_path.read_bytes()[4:8], b"ORTM")
+        outputs = runner.run_image("gender", np.zeros((1, 96, 96, 3), dtype=np.float32))
+        self.assertEqual(np.asarray(outputs[0]).shape, (1, 3))
 
 
 if __name__ == "__main__":

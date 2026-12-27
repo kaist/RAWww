@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-26 21:24+0300\n"
+"POT-Creation-Date: 2026-12-27 15:59+0300\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -1958,6 +1958,9 @@ msgstr ""
 msgid "РЕТУШЬ КОЖИ"
 msgstr ""
 
+msgid "Разделять по полу"
+msgstr ""
+
 msgid "Выравнивание тона"
 msgstr ""
 
@@ -1968,6 +1971,9 @@ msgid "Dodge & Burn"
 msgstr ""
 
 msgid "Дефекты кожи"
+msgstr ""
+
+msgid "Все лица"
 msgstr ""
 
 msgid "ЦВЕТ"
@@ -2004,6 +2010,12 @@ msgid "Пиксель в пиксель"
 msgstr ""
 
 msgid "Шторка сравнения: слева оригинал, справа результат"
+msgstr ""
+
+msgid "Мужчины"
+msgstr ""
+
+msgid "Женщины"
 msgstr ""
 
 msgid "Вписать в окно"

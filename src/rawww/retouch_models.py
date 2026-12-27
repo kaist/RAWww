@@ -22,11 +22,13 @@ import numpy as np
 from PIL import Image
 
 from .retouch_core_math import (
+    StrengthField,
     blend_heal,
     components,
     heal_zoom,
     inverse_soft_light,
     skin_region,
+    stage_active,
     work_size,
 )
 
@@ -39,6 +41,7 @@ MODEL_FILES = {
     "skin_tone": "retouch_skintone.ort",
     "mattifier": "retouch_mattifier.ort",
     "dodge_burn": "retouch_dodgeburn.ort",
+    "gender": "retouch_gender.ort",
 }
 
 # Параметры рабочего кадра моделей совпадают с Android-версией.
@@ -52,6 +55,8 @@ MAX_HEAL_COMPONENTS = 160
 HEAL_PATCH = 128
 HEAL_SESSIONS = 4
 HEAL_SENSITIVITY = 0.75
+GENDER_INPUT_SIZE = 96
+GENDER_FACE_SCALE = 1.5
 
 
 @dataclass
@@ -151,11 +156,14 @@ _RESIZE_CACHE_PIXELS = 3_000_000
 def _apply_soft_light_plane(
     window: np.ndarray,
     blend: np.ndarray,
-    strength: float,
+    strength: float | np.ndarray,
     mask: np.ndarray | None = None,
 ) -> None:
     """Оптимизированный soft-light для одного цветового канала окна кадра."""
-    blend = blend * np.float32(strength)
+    if isinstance(strength, np.ndarray):
+        blend = blend * strength
+    else:
+        blend = blend * np.float32(strength)
     if mask is not None:
         if not mask.any():
             return
@@ -180,18 +188,23 @@ def _apply_soft_light_plane(
 def apply_skin_tone_layer(
     target: np.ndarray,
     layer: SkinToneLayer,
-    strength: float,
+    strength: float | StrengthField,
     mask: np.ndarray | None = None,
 ) -> None:
     """Накладывает soft-light слой Skin Tone на full-resolution кадр.
 
     `mask` — маска кожи 0..255 в размере кадра (как в оригинальном Skin Tone):
     ею масштабируется прозрачность слоя, поэтому губы, глаза, брови, волосы и
-    фон остаются нетронутыми.
+    фон остаются нетронутыми. `strength` может быть числом или пространственной
+    силой `StrengthField` по маскам пола.
     """
-    strength = float(np.clip(strength, 0.0, 1.0))
-    if strength <= 0.0:
-        return
+    if isinstance(strength, StrengthField):
+        if strength.maximum <= 0.0:
+            return
+    else:
+        strength = float(np.clip(strength, 0.0, 1.0))
+        if strength <= 0.0:
+            return
     height, width = target.shape[:2]
     if mask is not None:
         if mask.shape != (height, width):
@@ -212,11 +225,12 @@ def apply_skin_tone_layer(
         mask_chunk = None if mask is None else mask[top:bottom]
         if mask_chunk is not None and not mask_chunk.any():
             continue
+        strength_chunk = strength.rows(top, bottom) if isinstance(strength, StrengthField) else strength
         for channel in range(3):
             _apply_soft_light_plane(
                 target[top:bottom, :, channel],
                 planes[channel][top:bottom],
-                strength,
+                strength_chunk,
                 mask_chunk,
             )
 
@@ -224,7 +238,7 @@ def apply_skin_tone_layer(
 def apply_dodge_burn_mask(
     target: np.ndarray,
     layer: DodgeBurnLayer,
-    strength: float,
+    strength: float | StrengthField,
     mask: np.ndarray | None = None,
 ) -> None:
     """Увеличивает карту Dodge & Burn и смешивает soft-light только по активным пикселям.
@@ -232,9 +246,13 @@ def apply_dodge_burn_mask(
     `mask` — всегда включённый в оригинальном приложении режим «только кожа»:
     маска кожи 0..255 ограничивает эффект, не изменяя фон и одежду.
     """
-    strength = float(np.clip(strength, 0.0, 1.0))
-    if strength <= 0.0:
-        return
+    if isinstance(strength, StrengthField):
+        if strength.maximum <= 0.0:
+            return
+    else:
+        strength = float(np.clip(strength, 0.0, 1.0))
+        if strength <= 0.0:
+            return
     height, width = target.shape[:2]
     if mask is not None and mask.shape != (height, width):
         raise ValueError("маска кожи не совпадает с размером кадра")
@@ -256,8 +274,13 @@ def apply_dodge_burn_mask(
             active = mask_chunk > 0
         if not active.any():
             continue
+        strength_chunk = strength.rows(top, bottom) if isinstance(strength, StrengthField) else strength
         ys, xs = np.nonzero(active)
-        blend = value[ys, xs] * np.float32(strength * 2.0)
+        blend = value[ys, xs]
+        if isinstance(strength_chunk, np.ndarray):
+            blend = blend * strength_chunk[ys, xs] * np.float32(2.0)
+        else:
+            blend = blend * np.float32(strength_chunk * 2.0)
         if mask_chunk is not None:
             blend = blend * (mask_chunk[ys, xs].astype(np.float32) * np.float32(1.0 / 255.0))
         window = target[top:bottom]
@@ -273,16 +296,29 @@ def apply_dodge_burn_mask(
         window[ys, xs] = coeff.astype(np.uint8)
 
 
-def blend_mattifier(target: np.ndarray, layer: MattifierLayer, strength: float) -> None:
+def blend_mattifier(
+    target: np.ndarray,
+    layer: MattifierLayer,
+    strength: float | StrengthField,
+) -> None:
     """Смешивает RGBA-слой Mattifier по Darken с учётом альфы и силы."""
-    strength = float(np.clip(strength, 0.0, 1.0))
-    if strength <= 0.0:
-        return
+    if isinstance(strength, StrengthField):
+        if strength.maximum <= 0.0:
+            return
+    else:
+        strength = float(np.clip(strength, 0.0, 1.0))
+        if strength <= 0.0:
+            return
     height, width = target.shape[:2]
     chunk = 256
     for top in range(0, height, chunk):
         bottom = min(top + chunk, height)
-        alpha = layer.alpha[top:bottom].astype(np.float32) * np.float32(strength / 255.0)
+        strength_chunk = strength.rows(top, bottom) if isinstance(strength, StrengthField) else strength
+        alpha = layer.alpha[top:bottom].astype(np.float32)
+        if isinstance(strength_chunk, np.ndarray):
+            alpha = alpha * strength_chunk * np.float32(1.0 / 255.0)
+        else:
+            alpha = alpha * np.float32(strength_chunk / 255.0)
         window = target[top:bottom]
         darkened = np.minimum(window, layer.layer[top:bottom])
         base = window.astype(np.float32)
@@ -338,7 +374,7 @@ class ModelRunner:
     def path(self, key: str) -> Path:
         return self.models_dir / MODEL_FILES[key]
 
-    def missing(self, keys: tuple[str, ...] = ("segmenter", "face_parser", "heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn")) -> list[str]:
+    def missing(self, keys: tuple[str, ...] = ("segmenter", "face_parser", "heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn", "gender")) -> list[str]:
         return [MODEL_FILES[key] for key in keys if not self.path(key).is_file()]
 
     def _session(self, key: str):
@@ -411,6 +447,72 @@ class ModelRunner:
             for future in futures:
                 future.result()
         return outputs  # type: ignore[return-value]
+
+
+# ------------------------------------------------------------ gender input
+
+def gender_input(rgb: np.ndarray, box) -> np.ndarray | None:
+    """Готовит квадратный кроп лица 96×96 для модели пола Arams.
+
+    Как ``batchCropAndFitImageAreaToFile`` + ``getFaceGender``: вокруг центра
+    рамки берётся квадрат со стороной ``1.5 * max(ширина, высота)``, он
+    вписывается в 96×96 с чёрным фоном; цвета остаются RGB 0..255 float32 без
+    деления на 255 — именно так обучена ``genderage_0_255_c_last``.
+    """
+    left, top, right, bottom = (float(value) for value in box[:4])
+    width, height = right - left, bottom - top
+    side = GENDER_FACE_SCALE * max(abs(width), abs(height))
+    if not math.isfinite(side) or side <= 1e-3:
+        return None
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    x0, y0 = cx - side / 2.0, cy - side / 2.0
+    x1, y1 = cx + side / 2.0, cy + side / 2.0
+    frame = rgb
+    pad_left = max(0, math.ceil(-x0))
+    pad_top = max(0, math.ceil(-y0))
+    pad_right = max(0, math.ceil(x1 - rgb.shape[1]))
+    pad_bottom = max(0, math.ceil(y1 - rgb.shape[0]))
+    if pad_left or pad_top or pad_right or pad_bottom:
+        frame = np.pad(
+            rgb,
+            ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+            mode="constant",
+            constant_values=0,
+        )
+        x0 += pad_left
+        x1 += pad_left
+        y0 += pad_top
+        y1 += pad_top
+    image = Image.fromarray(frame, "RGB")
+    crop = image.resize(
+        (GENDER_INPUT_SIZE, GENDER_INPUT_SIZE),
+        Image.Resampling.LANCZOS,
+        box=(x0, y0, x1, y1),
+    )
+    return np.ascontiguousarray(np.asarray(crop, dtype=np.float32))
+
+
+def classify_gender(runner: ModelRunner, rgb: np.ndarray, box) -> str:
+    """Определяет пол лица: ``male``, ``female`` или ``unknown``.
+
+    Модель возвращает три числа: ``s[1] > s[0]`` — мужчина, иначе женщина
+    (третье число — возраст, для ретуши не используется). Любая ошибка
+    инференса оставляет лицо неопределённым, и тогда работают настройки
+    «Все лица».
+    """
+    tensor = gender_input(rgb, box)
+    if tensor is None:
+        return "unknown"
+    try:
+        outputs = runner.run_image("gender", tensor[None, ...])
+        if not outputs:
+            return "unknown"
+        scores = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+    except Exception:
+        return "unknown"
+    if scores.size < 2 or not np.isfinite(scores[:2]).all():
+        return "unknown"
+    return "male" if float(scores[1]) > float(scores[0]) else "female"
 
 
 # ---------------------------------------------------------------- model input
@@ -653,11 +755,10 @@ def prepare_layers(
     stale=None,
 ) -> bool:
     """Досчитывает недостающие слои в кэш; False — запрос устарел."""
-    heal_strength = float(np.clip(settings.heal_strength, 0.0, 1.0))
-    tone_strength = float(np.clip(settings.tone_strength, 0.0, 1.0))
-    matte_strength = float(np.clip(settings.matte_strength, 0.0, 1.0))
-    dodge_strength = float(np.clip(settings.dodge_burn, 0.0, 1.0))
-    heal_active = heal_strength > 0.0
+    # Этап включается, если сила больше нуля хотя бы у одной группы лиц:
+    # при раздельной ретуши «Все лица» могут стоять на нуле, а мужчины или
+    # женщины — быть активны.
+    heal_active = stage_active(settings, "heal_strength")
     if cache.base_heal != heal_active:
         cache.base_heal = heal_active
         cache.tone = None
@@ -672,15 +773,15 @@ def prepare_layers(
     base = cache.heal.image if heal_active and cache.heal is not None else rgb
     # Как в Arams: Heal → Mattifier → Dodge Burn → Skin Tone. Считаем слои
     # независимо от healed-кадра, поэтому порядок вычисления не важен.
-    if dodge_strength > 0.0 and cache.dodge is None:
+    if stage_active(settings, "dodge_burn") and cache.dodge is None:
         cache.dodge = dodge_burn_layer(runner, base, masks.faces)
         if stale is not None and stale():
             return False
-    if matte_strength > 0.0 and cache.mattifier is None:
+    if stage_active(settings, "matte_strength") and cache.mattifier is None:
         cache.mattifier = mattifier_layer(runner, base, masks.faces)
         if stale is not None and stale():
             return False
-    if tone_strength > 0.0 and cache.tone is None:
+    if stage_active(settings, "tone_strength") and cache.tone is None:
         cache.tone = skin_tone_layer(runner, base, masks.faces)
         if stale is not None and stale():
             return False
@@ -698,7 +799,9 @@ __all__ = [
     "apply_skin_tone_layer",
     "blend_heal",
     "blend_mattifier",
+    "classify_gender",
     "dodge_burn_layer",
+    "gender_input",
     "heal_layer",
     "mattifier_layer",
     "prepare_layers",

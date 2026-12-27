@@ -27,6 +27,105 @@ class Component:
     pixels: list[tuple[int, int]]
 
 
+# Этапы кожи, у которых сила может задаваться отдельно для мужских и женских лиц.
+GENDER_STAGES = ("tone_strength", "matte_strength", "dodge_burn", "heal_strength")
+
+
+def _strength_value(value, fallback: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    return min(1.0, max(0.0, number))
+
+
+def stage_strengths(settings, stage: str) -> tuple[float, float, float]:
+    """Возвращает силы этапа (все лица, мужчины, женщины).
+
+    Базовое поле настроек — «Все лица»: оно действует на весь кадр, включая
+    лица с неопределённым полом и области вне радиальных масок. Недвинутое
+    переопределение мужчин или женщин наследует базовое значение, как в Arams.
+    """
+    base = _strength_value(getattr(settings, stage, 0.0))
+    if not bool(getattr(settings, "split_gender", False)):
+        return base, base, base
+    male_override = None
+    female_override = None
+    overrides = getattr(settings, "male_overrides", None)
+    if isinstance(overrides, dict) and stage in overrides:
+        male_override = overrides[stage]
+    overrides = getattr(settings, "female_overrides", None)
+    if isinstance(overrides, dict) and stage in overrides:
+        female_override = overrides[stage]
+    male = base if male_override is None else _strength_value(male_override, base)
+    female = base if female_override is None else _strength_value(female_override, base)
+    return base, male, female
+
+
+def stage_active(settings, stage: str) -> bool:
+    """Включён ли этап хотя бы для одной группы лиц."""
+    return max(stage_strengths(settings, stage)) > 0.0
+
+
+@dataclass(frozen=True)
+class StrengthField:
+    """Пространственная сила этапа по радиальным маскам пола.
+
+    Маски ``male_mask``/``female_mask`` — uint8 0..255 в размере кадра.
+    В пикселе веса считаются как в шейдере Arams: если сумма мужской и женской
+    масок больше единицы, они нормализуются, а доля «всех лиц» обнуляется.
+    """
+
+    base: float
+    male: float
+    female: float
+    male_mask: np.ndarray | None = None
+    female_mask: np.ndarray | None = None
+
+    @property
+    def scalar(self) -> float | None:
+        """Постоянная сила, если пол не влияет или масок нет."""
+        if self.male_mask is None or self.female_mask is None:
+            return float(self.base)
+        if self.male == self.base and self.female == self.base:
+            return float(self.base)
+        return None
+
+    @property
+    def maximum(self) -> float:
+        return max(float(self.base), float(self.male), float(self.female))
+
+    def _combine(self, male_raw: np.ndarray, female_raw: np.ndarray) -> np.ndarray:
+        male = np.asarray(male_raw, dtype=np.float32) * np.float32(1.0 / 255.0)
+        female = np.asarray(female_raw, dtype=np.float32) * np.float32(1.0 / 255.0)
+        total = male + female
+        scale = np.ones_like(total)
+        over = total > 1.0
+        if over.any():
+            scale[over] = np.float32(1.0) / total[over]
+        rest = np.clip(np.float32(1.0) - total, 0.0, 1.0)
+        weights = rest * np.float32(self.base)
+        if self.male:
+            weights = weights + male * scale * np.float32(self.male)
+        if self.female:
+            weights = weights + female * scale * np.float32(self.female)
+        return np.asarray(weights, dtype=np.float32)
+
+    def rows(self, top: int, bottom: int) -> float | np.ndarray:
+        scalar = self.scalar
+        if scalar is not None:
+            return scalar
+        return self._combine(self.male_mask[top:bottom], self.female_mask[top:bottom])
+
+    def at(self, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+        scalar = self.scalar
+        if scalar is not None:
+            return np.full(len(ys), scalar, dtype=np.float32)
+        return self._combine(self.male_mask[ys, xs], self.female_mask[ys, xs])
+
+
 def _round_half_up(value: float) -> int:
     return int(math.floor(float(value) + 0.5))
 
@@ -59,13 +158,32 @@ def inverse_soft_light(base: np.ndarray, target: np.ndarray) -> np.ndarray:
     return np.clip(layer, 0.0, 1.0).astype(np.float32)
 
 
-def blend_heal(target: np.ndarray, healed: np.ndarray, mask: np.ndarray, strength: float) -> None:
+def blend_heal(
+    target: np.ndarray,
+    healed: np.ndarray,
+    mask: np.ndarray,
+    strength: float | StrengthField,
+) -> None:
     """Вписывает healed-пиксели через бинарную маску с прозрачностью 0..1."""
-    strength = float(np.clip(strength, 0.0, 1.0))
-    if strength <= 0.0:
-        return
+    if isinstance(strength, StrengthField):
+        if strength.maximum <= 0.0:
+            return
+    else:
+        strength = float(np.clip(strength, 0.0, 1.0))
+        if strength <= 0.0:
+            return
     selected = mask != 0
     if not selected.any():
+        return
+    if isinstance(strength, StrengthField):
+        ys, xs = np.nonzero(selected)
+        weights = np.clip(strength.at(ys, xs), 0.0, 1.0)
+        if not np.any(weights > 0.0):
+            return
+        base = target[ys, xs].astype(np.float32)
+        fixed = healed[ys, xs].astype(np.float32)
+        mixed = base + (fixed - base) * weights[:, None]
+        target[ys, xs] = np.clip(mixed, 0.0, 255.0).astype(np.uint8)
         return
     if strength >= 0.999:
         target[selected] = healed[selected]

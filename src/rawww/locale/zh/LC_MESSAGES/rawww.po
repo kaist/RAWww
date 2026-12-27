@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-26 21:24+0300\n"
+"POT-Creation-Date: 2026-12-27 15:59+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh\n"
@@ -2000,6 +2000,9 @@ msgstr "模型在独立进程中运行，并随窗口一起卸载。"
 msgid "РЕТУШЬ КОЖИ"
 msgstr "皮肤修饰"
 
+msgid "Разделять по полу"
+msgstr "按性别分开"
+
 msgid "Выравнивание тона"
 msgstr "肤色均衡"
 
@@ -2012,6 +2015,9 @@ msgstr "加深减淡"
 #, fuzzy
 msgid "Дефекты кожи"
 msgstr "皮肤瑕疵"
+
+msgid "Все лица"
+msgstr "所有人脸"
 
 msgid "ЦВЕТ"
 msgstr "颜色"
@@ -2048,6 +2054,12 @@ msgstr "实际像素"
 
 msgid "Шторка сравнения: слева оригинал, справа результат"
 msgstr "对比滑帘：左侧为原图，右侧为结果"
+
+msgid "Мужчины"
+msgstr "男性"
+
+msgid "Женщины"
+msgstr "女性"
 
 msgid "Вписать в окно"
 msgstr "适应窗口"
@@ -2573,3 +2585,4 @@ msgstr "文件已存在：{path}"
 
 #~ msgid "Нейроретушь"
 #~ msgstr "神经网络修饰"
+

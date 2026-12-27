@@ -12,12 +12,12 @@ import sys
 from time import monotonic
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QProcess, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QFrame, QGraphicsPixmapItem, QGraphicsScene,
+    QButtonGroup, QDialog, QFileDialog, QFrame, QGraphicsPixmapItem, QGraphicsScene,
     QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSlider, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .batch_jobs import CallbackJobControl, UtilityJob, utility_progress_hub
@@ -44,6 +44,93 @@ def _native_failure_detail(process: QProcess) -> str:
     if code:
         return f"0x{code:08X}"
     return ""
+
+
+class GenderTabs(QWidget):
+    """Сегментированные вкладки «Все лица / Мужчины / Женщины».
+
+    Кнопки делят ширину панели поровну и не раздувают прокручиваемую область
+    длинными подписями: в отличие от QTabWidget, у которого размер вкладок
+    считается по тексту и иконке, здесь ширина всегда подстраивается под панель.
+    """
+
+    currentChanged = Signal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("batchRetouchGenderTabs")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self._bar = QWidget(self)
+        self._bar.setObjectName("batchRetouchGenderTabBar")
+        bar_layout = QHBoxLayout(self._bar)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setSpacing(4)
+        self._stack = QStackedWidget(self)
+        self._stack.setObjectName("batchRetouchGenderStack")
+        layout.addWidget(self._bar)
+        layout.addWidget(self._stack)
+        self._bar_layout = bar_layout
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons: list[QPushButton] = []
+        self._icon_names: list[str] = []
+        self._labels: list[str] = []
+        self._current = -1
+
+    def addTab(self, page: QWidget, icon_name: str, label: str) -> int:
+        index = len(self._buttons)
+        button = QPushButton(label, self._bar)
+        button.setObjectName("batchRetouchGenderTab")
+        button.setCheckable(True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.setIconSize(QSize(15, 15))
+        button.setFixedHeight(30)
+        button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        button.clicked.connect(lambda _checked=False, i=index: self.setCurrentIndex(i))
+        self._bar_layout.addWidget(button, 1)
+        self._group.addButton(button, index)
+        self._stack.addWidget(page)
+        self._buttons.append(button)
+        self._icon_names.append(icon_name)
+        self._labels.append(label)
+        self._refresh_icons()
+        if self._current < 0:
+            self.setCurrentIndex(0)
+        return index
+
+    def count(self) -> int:
+        return len(self._buttons)
+
+    def tabText(self, index: int) -> str:
+        return self._labels[index]
+
+    def currentIndex(self) -> int:
+        return self._current
+
+    def setCurrentIndex(self, index: int) -> None:
+        if not self._buttons:
+            return
+        index = max(0, min(index, len(self._buttons) - 1))
+        changed = index != self._current
+        self._current = index
+        for position, button in enumerate(self._buttons):
+            button.setChecked(position == index)
+        self._stack.setCurrentIndex(index)
+        self._refresh_icons()
+        if changed:
+            self.currentChanged.emit(index)
+
+    def tabBar(self) -> QWidget:
+        """Совместимый доступ к полосе вкладок для скрытия без разделения."""
+        return self._bar
+
+    def _refresh_icons(self) -> None:
+        for index, (button, name) in enumerate(zip(self._buttons, self._icon_names)):
+            color = "#ffffff" if index == self._current else "#aab4c0"
+            button.setIcon(_fomantic_icon(name, 15, color))
 
 
 class RetouchPreviewView(QGraphicsView):
@@ -274,6 +361,11 @@ class BatchRetouchDialog(QDialog):
         self._batch_result: tuple[int, int, int] | None = None
         self._batch_errors: list[str] = []
         self._sliders: list[QSlider] = []
+        # Вкладки «Мужчины»/«Женщины»: изменённый ползунок становится
+        # переопределением этапа, нетронутый наследует «Все лица».
+        self._gender_sliders: dict[str, dict[str, QSlider]] = {}
+        self._gender_labels: dict[str, dict[str, QLabel]] = {}
+        self._gender_overridden: dict[str, dict[str, bool]] = {}
         self._before_preview = QPixmap()
         self._after_preview = QPixmap()
         self._batch_started_at = 0.0
@@ -336,12 +428,28 @@ class BatchRetouchDialog(QDialog):
         # Панель разбита на блоки в том же порядке, в каком идут этапы
         # обработки: сначала кожа, потом цвет всего кадра, последней — таблица.
         skin = self._group(inner, _("РЕТУШЬ КОЖИ"))
-        self.tone = self._slider(skin, _("Выравнивание тона"), "retouch/tone_strength", 50)
-        self.matte = self._slider(skin, _("Матирование"), "retouch/matte_strength", 0)
-        self.dodge = self._slider(skin, _("Dodge & Burn"), "retouch/dodge_burn", 0)
+        self.split_gender = SettingsCheckBox(_("Разделять по полу"))
+        self.split_gender.setObjectName("batchResizeOption")
+        self.split_gender.setChecked(self._settings.value("retouch/split_gender", False, bool))
+        skin.addWidget(self.split_gender)
+        self.gender_tabs = GenderTabs()
+        all_page, all_layout = self._gender_page()
+        self.tone = self._slider(all_layout, _("Выравнивание тона"), "retouch/tone_strength", 50)
+        self.matte = self._slider(all_layout, _("Матирование"), "retouch/matte_strength", 0)
+        self.dodge = self._slider(all_layout, _("Dodge & Burn"), "retouch/dodge_burn", 0)
         # Отдельный выключатель «Дефектов кожи» (Retouch4me Heal) не нужен:
         # ноль на ползунке и есть выключенный этап, воркер тогда его не запускает.
-        self.heal_strength = self._slider(skin, _("Дефекты кожи"), "retouch/heal_strength", 100)
+        self.heal_strength = self._slider(all_layout, _("Дефекты кожи"), "retouch/heal_strength", 100)
+        self.gender_tabs.addTab(all_page, "users", _("Все лица"))
+        self._build_gender_tabs((
+            ("tone_strength", _("Выравнивание тона"), self.tone),
+            ("matte_strength", _("Матирование"), self.matte),
+            ("dodge_burn", _("Dodge & Burn"), self.dodge),
+            ("heal_strength", _("Дефекты кожи"), self.heal_strength),
+        ))
+        skin.addWidget(self.gender_tabs)
+        self.split_gender.toggled.connect(self._split_gender_toggled)
+        self._set_split_gender_visible(self.split_gender.isChecked())
 
         colour = self._group(inner, _("ЦВЕТ"))
         self.brightness = self._slider(colour, _("Яркость"), "retouch/brightness", 0, minimum=-100)
@@ -428,8 +536,12 @@ class BatchRetouchDialog(QDialog):
 
         # Навигация и масштаб живут поверх снимка: подпись с номером кадра не
         # нужна, а кнопки снаружи только отбирали высоту у самого фото.
-        overlay = QFrame(self.preview.viewport())
+        # Родитель — сам QGraphicsView, а не viewport: при 100 % QGraphicsView
+        # прокручивает содержимое viewport и уводит дочерние виджеты viewport
+        # за край окна вместе с ним, поэтому плашка исчезала.
+        overlay = QFrame(self.preview)
         overlay.setObjectName("batchRetouchOverlay")
+        self._preview_overlay = overlay
         overlay_row = QHBoxLayout(overlay)
         overlay_row.setContentsMargins(6, 6, 6, 6)
         overlay_row.setSpacing(6)
@@ -437,12 +549,15 @@ class BatchRetouchDialog(QDialog):
         self.previous.clicked.connect(lambda: self._move(-1))
         self.next = self._overlay_button("chevron-right", _("Следующая"))
         self.next.clicked.connect(lambda: self._move(1))
+        # Одна кнопка-переключатель: во вписанном виде показывает зум-плюс
+        # (открыть 100 %), в 100 % — зум-минус (вернуть вписанный вид).
         self.zoom_button = self._overlay_button("zoom", _("Пиксель в пиксель"))
         self.zoom_button.clicked.connect(lambda: self._set_preview_mode(not self._fit))
         for button in (self.previous, self.next, self.zoom_button):
             overlay_row.addWidget(button)
         overlay.adjustSize()
-        overlay.move(12, 12)
+        overlay.move(self.preview.viewport().pos() + QPoint(12, 12))
+        overlay.raise_()
         self._fit = True
         self.preview.setToolTip(_("Шторка сравнения: слева оригинал, справа результат"))
         return area
@@ -471,7 +586,81 @@ class BatchRetouchDialog(QDialog):
         layout.addWidget(group)
         return inner
 
-    def _slider(self, layout: QVBoxLayout, label: str, key: str, default: int, minimum: int = 0) -> QSlider:
+    @staticmethod
+    def _gender_page() -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        page.setObjectName("batchRetouchGenderPage")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        return page, layout
+
+    def _build_gender_tabs(self, stages) -> None:
+        """Создаёт вкладки «Мужчины»/«Женщины» и наследование от «Все лица».
+
+        В ``QSettings`` пишутся только реально изменённые ползунки пола. Пока
+        ключа нет, вкладка показывает и повторяет значение «Все лица»; первое
+        движение по ползунку закрепляет собственное значение за этим полом.
+        """
+        for gender, title in (("male", _("Мужчины")), ("female", _("Женщины"))):
+            page, layout = self._gender_page()
+            self.gender_tabs.addTab(page, gender, title)
+            self._gender_sliders[gender] = {}
+            self._gender_labels[gender] = {}
+            self._gender_overridden[gender] = {}
+            for stage, label, base_slider in stages:
+                setting_key = f"retouch/gender/{gender}/{stage}"
+                slider, value_label = self._slider_row(layout, label)
+                raw = self._settings.value(setting_key, None)
+                overridden = raw is not None
+                try:
+                    initial = int(raw) if overridden else base_slider.value()
+                except (TypeError, ValueError):
+                    initial = base_slider.value()
+                    overridden = False
+                slider.blockSignals(True)
+                slider.setValue(initial)
+                slider.blockSignals(False)
+                value_label.setText(f"{initial} %")
+                self._gender_sliders[gender][stage] = slider
+                self._gender_labels[gender][stage] = value_label
+                self._gender_overridden[gender][stage] = overridden
+                slider.valueChanged.connect(
+                    lambda number, g=gender, s=stage, k=setting_key:
+                    self._gender_slider_changed(g, s, k, number)
+                )
+        for stage, _label, base_slider in stages:
+            base_slider.valueChanged.connect(
+                lambda number, s=stage: self._base_skin_changed(s, number)
+            )
+
+    def _gender_slider_changed(self, gender: str, stage: str, key: str, value: int) -> None:
+        self._gender_overridden[gender][stage] = True
+        self._settings.setValue(key, value)
+
+    def _base_skin_changed(self, stage: str, value: int) -> None:
+        for gender in ("male", "female"):
+            if self._gender_overridden[gender][stage]:
+                continue
+            slider = self._gender_sliders[gender][stage]
+            if slider.value() == value:
+                continue
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+            self._gender_labels[gender][stage].setText(f"{value} %")
+
+    def _set_split_gender_visible(self, visible: bool) -> None:
+        self.gender_tabs.tabBar().setVisible(visible)
+        if not visible:
+            self.gender_tabs.setCurrentIndex(0)
+
+    def _split_gender_toggled(self, checked: bool) -> None:
+        self._settings.setValue("retouch/split_gender", checked)
+        self._set_split_gender_visible(checked)
+        self._queue_exact_preview()
+
+    def _slider_row(self, layout: QVBoxLayout, label: str, minimum: int = 0) -> tuple[QSlider, QLabel]:
         row = QHBoxLayout()
         row.setSpacing(6)
         caption = QLabel(label)
@@ -485,15 +674,18 @@ class BatchRetouchDialog(QDialog):
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setObjectName("batchRetouchSlider")
         slider.setRange(minimum, 100)
-        slider.setValue(self._settings.value(key, default, int))
         sign = "+" if minimum < 0 else ""
         slider.valueChanged.connect(lambda number, text=value: text.setText(f"{number:{sign}} %"))
         slider.valueChanged.connect(lambda _number: self._queue_preview())
-        slider.valueChanged.connect(lambda number, name=key: self._settings.setValue(name, number))
         slider.sliderReleased.connect(self._queue_exact_preview)
-        slider.valueChanged.emit(slider.value())
         layout.addWidget(slider)
         self._sliders.append(slider)
+        return slider, value
+
+    def _slider(self, layout: QVBoxLayout, label: str, key: str, default: int, minimum: int = 0) -> QSlider:
+        slider, _value = self._slider_row(layout, label, minimum)
+        slider.valueChanged.connect(lambda number, name=key: self._settings.setValue(name, number))
+        slider.setValue(self._settings.value(key, default, int))
         return slider
 
     def _options(self) -> dict:
@@ -508,6 +700,16 @@ class BatchRetouchDialog(QDialog):
             "lut_path": self.lut_path.text() if self.lut_enabled.isChecked() else "",
             "lut_strength": self.lut_strength.value() / 100,
         }
+        split_gender = self.split_gender.isChecked()
+        values["split_gender"] = split_gender
+        if split_gender:
+            for gender in ("male", "female"):
+                overrides = {
+                    stage: self._gender_sliders[gender][stage].value() / 100
+                    for stage in ("tone_strength", "matte_strength", "dodge_burn", "heal_strength")
+                    if self._gender_overridden[gender][stage]
+                }
+                values[f"{gender}_overrides"] = overrides
         return values
 
     def _set_preview_mode(self, fit: bool) -> None:
@@ -620,11 +822,17 @@ class BatchRetouchDialog(QDialog):
         self.batch.setEnabled(False)
         self.progress.start(len(sources), _("Подготовка…"))
         self.status.setText(_("Запущена пакетная ретушь…"))
-        # Пакет получает всю машину: процесс предпросмотра с его моделями и
-        # кэшем кадра на это время закрывается.
-        self._stop_preview_process()
+        # Если предпросмотр уже загрузил модели, пакет переиспользует его
+        # процесс: воркер отпустит кэш кадра и маски, но не будет заново
+        # импортировать ONNX Runtime и создавать сессии моделей. Новый процесс
+        # запускается только когда живого предпросмотра нет.
+        reused = self._take_preview_worker()
+        if reused is not None:
+            self._batch_process = reused
+        else:
+            self._stop_preview_process()
+            self._batch_process = self._start_worker(preview=False)
         self.preview.set_loading(False)
-        self._batch_process = self._start_worker(preview=False)
         self._batch_control = CallbackJobControl(
             lambda: self._command("pause"),
             lambda: self._command("resume"),
@@ -653,11 +861,39 @@ class BatchRetouchDialog(QDialog):
             tasks.append({"source": str(source), "target": str(candidate), "max_side": None})
         return tasks
 
+    def _take_preview_worker(self) -> QProcess | None:
+        """Передаёт живой процесс предпросмотра пакету без перезапуска.
+
+        Подписки процесса предпросмотра определяют режим в момент сигнала по
+        `_batch_process is process`, поэтому после передачи их события
+        разбираются уже как пакетные. Буферы stdout и счётчик ответов
+        предпросмотра очищаются, чтобы не смешать их с протоколом пакета.
+        """
+        process = self._preview_process
+        if process is None or process.state() == QProcess.ProcessState.NotRunning:
+            return None
+        self._preview_process = None
+        self._pending_previews = 0
+        self._streams["preview"] = b""
+        self._streams["batch"] = b""
+        # Свойство переживает сброс _batch_process в _finished, поэтому поздние
+        # события stdout уже завершившегося пакетного процесса не примутся за
+        # события предпросмотра.
+        process.setProperty("retouchBatch", True)
+        return process
+
     def _start_worker(self, *, preview: bool) -> QProcess:
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        process.readyReadStandardOutput.connect(lambda p=process, is_preview=preview: self._read_events(p, is_preview))
-        process.finished.connect(lambda _code, _status, p=process, is_preview=preview: self._finished(p, is_preview))
+        # Один и тот же процесс может стать пакетным (см. _take_preview_worker),
+        # поэтому режим определяется по свойству в момент сигнала.
+        process.setProperty("retouchBatch", not preview)
+        process.readyReadStandardOutput.connect(
+            lambda p=process: self._read_events(p, not bool(p.property("retouchBatch")))
+        )
+        process.finished.connect(
+            lambda _code, _status, p=process: self._finished(p, not bool(p.property("retouchBatch")))
+        )
         process.errorOccurred.connect(lambda _error, p=process: self._worker_start_error(p))
         if getattr(sys, "frozen", False):
             process.start(sys.executable, ["--retouch-worker", "--stdin"])

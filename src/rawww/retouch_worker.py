@@ -29,6 +29,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .imaging import RAW_EXTENSIONS, _rawpy, decode_original_pixels, decode_pixels, read_export_metadata
+from .retouch_core_math import stage_active
 from .retouch_models import RetouchCache
 from .retouch_pipeline import MASK_SIDE, RetouchSettings, SkinMasks, SkinRetoucher, crop_masks
 from .runtime_paths import data_path
@@ -127,7 +128,7 @@ class _Preview:
     def __init__(self, retoucher: SkinRetoucher) -> None:
         self._retoucher = retoucher
         self._frame: _Frame | None = None
-        self._whole: tuple[str, SkinMasks, tuple[int, int]] | None = None
+        self._whole: tuple[str, np.ndarray, SkinMasks, tuple[int, int]] | None = None
 
     def run(self, task: dict, settings: RetouchSettings, *, stale) -> None:
         source = Path(task["source"])
@@ -138,8 +139,14 @@ class _Preview:
             rgb, origin, full_size = _read(source, task.get("max_side"), region)
             frame = _Frame(key, rgb, origin, full_size)
             self._frame = frame
+        split_gender = bool(getattr(settings, "split_gender", False))
         if frame.masks is None:
-            frame.masks = self._masks(source, frame, region)
+            frame.masks = self._masks(source, frame, region, include_gender=split_gender)
+        elif split_gender and not frame.masks.gender_ready:
+            if region is None:
+                frame.masks = self._retoucher.ensure_gender_masks(frame.rgb, frame.masks)
+            else:
+                frame.masks = self._masks(source, frame, region, include_gender=True)
         if stale():
             return
         # Слои этапов считаются один раз на кадр/базис Heal и лежат в
@@ -152,22 +159,40 @@ class _Preview:
             return
         self._send(frame, self._retoucher.finish(result, settings), exact=True)
 
-    def _masks(self, source: Path, frame: _Frame, region: tuple[int, int, int, int] | None) -> SkinMasks:
+    def _masks(
+        self,
+        source: Path,
+        frame: _Frame,
+        region: tuple[int, int, int, int] | None,
+        *,
+        include_gender: bool = False,
+    ) -> SkinMasks:
         """Даёт маски кадра, а для кропа 100 % — вырезку из масок целого снимка.
 
         По кропу маски считать нельзя: лицо крупным планом не влезает в него
         целиком, детектор молчит, парсинг лица не запускается и губы с глазами
         остаются в маске. Маски целого снимка кэшируются на снимок, поэтому
-        прокрутка при 100 % не платит за сегментацию повторно.
+        прокрутка при 100 % не платит за сегментацию повторно. Пол считается
+        только по запросу (`include_gender`), чтобы выключенное разделение не
+        запускало модель пола.
         """
         if region is None:
-            return self._retoucher.skin_masks(frame.rgb)
+            return self._retoucher.skin_masks(frame.rgb, include_gender=include_gender)
         cached = self._whole
         if cached is None or cached[0] != str(source):
             whole, _origin, _full = _read(source, MASK_SIDE)
-            cached = (str(source), self._retoucher.skin_masks(whole), (whole.shape[1], whole.shape[0]))
+            cached = (
+                str(source),
+                whole,
+                self._retoucher.skin_masks(whole, include_gender=include_gender),
+                (whole.shape[1], whole.shape[0]),
+            )
             self._whole = cached
-        _key, masks, size = cached
+        elif include_gender and not cached[2].gender_ready:
+            masks = self._retoucher.ensure_gender_masks(cached[1], cached[2])
+            cached = (cached[0], cached[1], masks, cached[3])
+            self._whole = cached
+        _key, _whole_rgb, masks, size = cached
         share = (size[0] / frame.full_size[0], size[1] / frame.full_size[1])
         left, top = frame.origin
         box = (
@@ -386,11 +411,9 @@ def _batch(
             _event("error", message=f"{Path(task['source']).name}: {exc}")
 
     workers = _frame_workers(
-        neural=bool(
-            settings.heal_strength > 0
-            or settings.tone_strength > 0
-            or settings.matte_strength > 0
-            or settings.dodge_burn > 0
+        neural=any(
+            stage_active(settings, stage)
+            for stage in ("heal_strength", "tone_strength", "matte_strength", "dodge_burn")
         ),
         megapixels=_batch_megapixels(tasks),
         gpu=any(getattr(getattr(retoucher, name, None), "gpu", False)
@@ -512,6 +535,11 @@ def main(argv: list[str] | None = None) -> int:
                     if closed:
                         return 0
                     continue
+                # Пакет переиспользует уже загруженные модели предпросмотра, но
+                # кэш распакованного кадра и маски ему не нужны: отпускаем их
+                # до старта, чтобы не держать лишнюю память рядом с кадрами.
+                preview = None
+                gc.collect()
                 _batch(retoucher, job["tasks"], settings, control)
                 _event("finished")
                 return 0

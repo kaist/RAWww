@@ -22,7 +22,8 @@ from .runtime_paths import data_path
 
 
 FOMANTIC_ICON_CODES = {
-    "images": "\uf302", "grid": "\uf00a", "user": "\uf007", "brush": "\uf1fc", "pencil": "\uf303", "media": "\uf87c",
+    "images": "\uf302", "grid": "\uf00a", "user": "\uf007", "users": "\uf0c0",
+    "male": "\uf183", "female": "\uf182", "brush": "\uf1fc", "pencil": "\uf303", "media": "\uf87c",
     "sort": "\uf160", "search": "\uf002", "list": "\uf03a", "star": "\uf005", "ban": "\uf05e",
     "chevron-down": "\uf078", "chevron-up": "\uf077", "bookmark": "\uf02e",
     "chevron-left": "\uf053", "chevron-right": "\uf054", "eraser": "\uf12d", "font": "\uf031", "circle": "\uf111",
@@ -1431,7 +1432,8 @@ def apply_theme(app: QApplication) -> None:
             background: #3f6db5;
             border-color: #79aaff;
         }
-        QPushButton#toolbarPopupPrimaryButton, QPushButton#toolbarPopupUtilityButton {
+        QPushButton#toolbarPopupPrimaryButton, QPushButton#toolbarPopupUtilityButton,
+        QPushButton#toolbarPopupUtilitiesButton {
             min-height: 30px;
             padding: 4px 10px;
             border: 1px solid #4c4c4c;
@@ -1439,6 +1441,17 @@ def apply_theme(app: QApplication) -> None:
             background: #3a3a3a;
             color: #ededed;
             text-align: left;
+        }
+        QPushButton#toolbarPopupUtilitiesButton {
+            min-height: 42px;
+            padding: 8px 12px;
+            border-radius: 7px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        QPushButton#toolbarPopupUtilitiesButton:hover:!disabled {
+            background: #454545;
+            border-color: #707070;
         }
         QPushButton#toolbarPopupPrimaryButton {
             background: #315b80;
@@ -1453,7 +1466,8 @@ def apply_theme(app: QApplication) -> None:
             border-color: #414141;
             font-weight: 400;
         }
-        QPushButton#toolbarPopupUtilityButton:disabled {
+        QPushButton#toolbarPopupUtilityButton:disabled,
+        QPushButton#toolbarPopupUtilitiesButton:disabled {
             color: #777d84;
             background: #303030;
             border-color: #414141;
@@ -1566,6 +1580,33 @@ def apply_theme(app: QApplication) -> None:
             font-size: 11px;
             font-weight: 700;
             letter-spacing: 1px;
+        }
+        QWidget#batchRetouchGenderTabs,
+        QWidget#batchRetouchGenderTabBar,
+        QStackedWidget#batchRetouchGenderStack {
+            background: transparent;
+            border: 0;
+        }
+        QWidget#batchRetouchGenderPage { background: transparent; }
+        QPushButton#batchRetouchGenderTab {
+            background: #2c2c2c;
+            border: 1px solid #3d3d3d;
+            border-radius: 7px;
+            color: #aab4c0;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 0 2px;
+            text-align: center;
+        }
+        QPushButton#batchRetouchGenderTab:hover:!checked {
+            background: #363636;
+            border-color: #505050;
+            color: #d8dee5;
+        }
+        QPushButton#batchRetouchGenderTab:checked {
+            background: #355d8c;
+            border-color: #79aaff;
+            color: #ffffff;
         }
         QSlider#batchRetouchSlider { background: transparent; min-height: 18px; }
         QSlider#batchRetouchSlider::groove:horizontal { height: 4px; background: #1b1b1b; border-radius: 2px; }

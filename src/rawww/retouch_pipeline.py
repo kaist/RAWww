@@ -19,13 +19,19 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
-from .retouch_core_math import blend_heal
+from .retouch_core_math import (
+    StrengthField,
+    blend_heal,
+    stage_active,
+    stage_strengths,
+)
 from .retouch_models import (
     ModelRunner,
     RetouchCache,
     apply_dodge_burn_mask,
     apply_skin_tone_layer,
     blend_mattifier,
+    classify_gender,
     prepare_layers,
 )
 
@@ -45,23 +51,37 @@ class RetouchSettings:
     saturation: float = 0.0
     lut_path: str = ""
     lut_strength: float = 1.0
+    # Раздельная ретушь по полу: поля силы выше — вкладка «Все лица».
+    # В overrides попадают только переопределённые этапы мужчин или женщин;
+    # отсутствующий этап наследует «Все лица».
+    split_gender: bool = False
+    male_overrides: dict[str, float] | None = None
+    female_overrides: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
 class SkinMasks:
-    """Маски кадра: мягкая маска кожи, доля лица в пикселе и размер лица.
+    """Маски кадра: кожа, лица и радиальные маски пола.
 
     Считается один раз на кадр и переиспользуется при движении ползунков:
     ползунки меняют только прозрачность готовых слоёв, но не то, где кожа.
 
     `faces` — рамки найденных лиц в координатах кадра: по их высоте модели
-    этапов выбирают рабочий масштаб кадра.
+    этапов выбирают рабочий масштаб кадра. `male_mask`/`female_mask` — мягкие
+    радиальные маски вокруг лиц 0..255 (R/G канал маски Arams); вне них и у
+    лиц с неопределённым полом действует «Все лица».
     """
 
     skin: np.ndarray
     face_area: np.ndarray | None
     face_scale: float
     faces: tuple[tuple[float, float, float, float], ...] = ()
+    male_mask: np.ndarray | None = None
+    female_mask: np.ndarray | None = None
+    face_genders: tuple[str, ...] = ()
+    # Пол и маски пола считаются лениво, только когда включено разделение:
+    # при выключенном чекбоксе модель пола не запускается вообще.
+    gender_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,7 +235,88 @@ def crop_masks(masks: SkinMasks, box: tuple[float, float, float, float], target:
         )
         for face in masks.faces
     )
-    return SkinMasks(skin, face_area, masks.face_scale * target[0] / width, faces)
+
+    def crop_gender(values: np.ndarray | None) -> np.ndarray | None:
+        if values is None:
+            return None
+        return np.asarray(
+            Image.fromarray(values, "L").resize(target, Image.Resampling.BILINEAR, box=box),
+            dtype=np.uint8,
+        )
+
+    return SkinMasks(
+        skin,
+        face_area,
+        masks.face_scale * target[0] / width,
+        faces,
+        crop_gender(masks.male_mask),
+        crop_gender(masks.female_mask),
+        masks.face_genders,
+        masks.gender_ready,
+    )
+
+
+def build_gender_masks(
+    size: tuple[int, int],
+    faces: list[tuple[tuple[float, float, float, float], str]] | tuple[tuple[tuple[float, float, float, float], str], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Строит радиальные маски мужчин и женщин как ``iAt`` в Arams.
+
+    Для каждой рамки в координатах холста берётся центр, радиус
+    ``0.6 * max(ширина, высота)`` и внешняя граница ``1.3 * радиус``: до
+    радиуса вес 1, дальше линейно спадает до нуля. Канал R — мужчины, G —
+    женщины; лица с неопределённым полом не пишутся ни в один канал, поэтому
+    для них, как и вне масок, действует сила «Все лица». Пересекающиеся
+    маски одного канала объединяются максимумом, как в оригинальном шейдере.
+    """
+    width, height = max(1, int(size[0])), max(1, int(size[1]))
+    male = np.zeros((height, width), dtype=np.uint8)
+    female = np.zeros((height, width), dtype=np.uint8)
+    for box, gender in faces:
+        if gender not in ("male", "female"):
+            continue
+        left, top, right, bottom = (float(value) for value in box[:4])
+        if not all(math.isfinite(value) for value in (left, top, right, bottom)):
+            continue
+        if right <= left or bottom <= top:
+            continue
+        # Округление/усечение как Math.round/Math.trunc в рендерере Arams.
+        x0 = math.floor(left + 0.5)
+        y0 = math.floor(top + 0.5)
+        x1 = math.floor(right + 0.5)
+        y1 = math.floor(bottom + 0.5)
+        cx = math.trunc((x0 + x1) / 2)
+        cy = math.trunc((y0 + y1) / 2)
+        radius = max(abs(x1 - x0), abs(y1 - y0)) * 0.6
+        inner = math.trunc(radius)
+        outer = math.trunc(radius * 1.3)
+        if outer <= 0:
+            continue
+        x_start = max(0, math.floor(cx - outer))
+        x_end = min(width - 1, math.ceil(cx + outer))
+        y_start = max(0, math.floor(cy - outer))
+        y_end = min(height - 1, math.ceil(cy + outer))
+        if x_start > x_end or y_start > y_end:
+            continue
+        yy, xx = np.ogrid[y_start:y_end + 1, x_start:x_end + 1]
+        distance = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        if outer == inner:
+            weight = np.where(distance <= outer, 1.0, 0.0)
+        else:
+            weight = np.where(
+                distance <= inner,
+                1.0,
+                np.where(
+                    distance > outer,
+                    0.0,
+                    np.maximum(0.0, (outer - distance) / (outer - inner)),
+                ),
+            )
+        value = np.floor(weight * 255.0 + 0.5).astype(np.uint8)
+        target = male if gender == "male" else female
+        region = target[y_start:y_end + 1, x_start:x_end + 1]
+        np.maximum(region, value, out=region)
+    return male, female
 
 
 class SkinRetoucher:
@@ -230,7 +331,9 @@ class SkinRetoucher:
         self._runner = ModelRunner(models_dir, threads=threads)
         missing = [path.name for path in (segmenter, face_parser) if not path.is_file()]
         missing.extend(
-            self._runner.missing(("heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn"))
+            self._runner.missing(
+                ("heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn", "gender")
+            )
         )
         if missing:
             raise RuntimeError("Не найдены ONNX-модели: " + ", ".join(missing))
@@ -251,18 +354,52 @@ class SkinRetoucher:
         self._lut_lock = threading.Lock()
         self._lut_cache: tuple[tuple[str, int], CubeLut] | None = None
 
-    def skin_masks(self, rgb: np.ndarray) -> SkinMasks:
+    def skin_masks(self, rgb: np.ndarray, *, include_gender: bool = False) -> SkinMasks:
         """Считает маски кожи отдельно от обработки.
 
         Маски зависят только от кадра, поэтому предпросмотр считает их один раз и
         передаёт в `process` при каждом движении ползунка: сегментация и
         разбор лица стоят больше, чем весь цветовой этап на кадре превью.
+        Пол и радиальные маски пола считаются только при `include_gender=True`;
+        иначе их можно получить позже через `ensure_gender_masks` без повторного
+        разбора кожи и лица.
         """
-        return SkinMasks(*self._skin_masks(rgb))
+        return SkinMasks(*self._skin_masks(rgb, include_gender=include_gender))
+
+    def ensure_gender_masks(self, rgb: np.ndarray, masks: SkinMasks) -> SkinMasks:
+        """Досчитывает маски пола к уже готовым маскам кадра.
+
+        Сегментация кожи, детектор и парсер лица повторно не запускаются:
+        используются уже найденные рамки `masks.faces`. Вызывается только при
+        включённом разделении по полу.
+        """
+        if masks.gender_ready:
+            return masks
+        canvas = self._canvas(rgb.shape[1], rgb.shape[0])
+        male_mask, female_mask, face_genders = self._gender_masks(rgb, masks.faces, canvas)
+        return SkinMasks(
+            masks.skin,
+            masks.face_area,
+            masks.face_scale,
+            masks.faces,
+            male_mask,
+            female_mask,
+            face_genders,
+            True,
+        )
 
     def _skin_masks(
-        self, rgb: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray | None, float, tuple[tuple[float, float, float, float], ...]]:
+        self, rgb: np.ndarray, *, include_gender: bool = False
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray | None,
+        float,
+        tuple[tuple[float, float, float, float], ...],
+        np.ndarray | None,
+        np.ndarray | None,
+        tuple[str, ...],
+        bool,
+    ]:
         height, width = rgb.shape[:2]
         resized = np.asarray(Image.fromarray(rgb).resize((256, 256), Image.Resampling.BILINEAR), dtype=np.float32) / 255
         logits = self._segmenter.run(None, {self._segmenter_input: resized[None]})[0][0]
@@ -286,10 +423,65 @@ class SkinRetoucher:
         skin = np.asarray(skin_image.resize((width, height), Image.Resampling.BILINEAR), dtype=np.uint8)
         if face_area is not None:
             face_area = _resize_map(face_area, (width, height), Image.Resampling.BILINEAR)
+        if include_gender:
+            male_mask, female_mask, face_genders = self._gender_masks(rgb, faces, canvas)
+        else:
+            male_mask, female_mask, face_genders = None, None, ()
         if face_scale <= 0:
             # Без найденного лица (кроп 100 %, спина, руки) остаётся оценка по кадру.
             face_scale = min(height, width) * .38
-        return skin, face_area, face_scale, faces
+        return (
+            skin,
+            face_area,
+            face_scale,
+            faces,
+            male_mask,
+            female_mask,
+            face_genders,
+            include_gender,
+        )
+
+    def _gender_masks(
+        self,
+        rgb: np.ndarray,
+        faces: tuple[tuple[float, float, float, float], ...],
+        canvas: tuple[int, int],
+    ) -> tuple[np.ndarray | None, np.ndarray | None, tuple[str, ...]]:
+        """Определяет пол лиц и строит радиальные маски в размере холста."""
+        if not faces:
+            return None, None, ()
+        genders: list[str] = []
+        for box in faces:
+            runner = getattr(self, "_runner", None)
+            if runner is None:
+                genders.append("unknown")
+                continue
+            # Ошибка модели пола не должна отменять ретушь: лицо останется
+            # неопределённым и получит настройки «Все лица».
+            genders.append(classify_gender(runner, rgb, box))
+        face_genders = tuple(genders)
+        if not any(gender in ("male", "female") for gender in genders):
+            return None, None, face_genders
+        height, width = rgb.shape[:2]
+        cw, ch = canvas
+        sx, sy = cw / float(width), ch / float(height)
+        scaled = [
+            (
+                (box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy),
+                gender,
+            )
+            for box, gender in zip(faces, genders)
+        ]
+        male_canvas, female_canvas = build_gender_masks(canvas, scaled)
+        male_mask = np.asarray(
+            Image.fromarray(male_canvas, "L").resize((width, height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        female_mask = np.asarray(
+            Image.fromarray(female_canvas, "L").resize((width, height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        return male_mask, female_mask, face_genders
 
     @staticmethod
     def _canvas(width: int, height: int) -> tuple[int, int]:
@@ -457,13 +649,14 @@ class SkinRetoucher:
         пересчитываются, пока не изменился кадр или базис Heal. Возвращает
         `None`, если вызов прерван устаревшим запросом (`stale()`).
         """
-        tone = float(np.clip(settings.tone_strength, 0, 1))
-        matte = float(np.clip(settings.matte_strength, 0, 1))
-        dodge = float(np.clip(settings.dodge_burn, 0, 1))
-        heal = float(np.clip(settings.heal_strength, 0, 1))
-        if not (tone or matte or dodge or heal):
+        if not any(stage_active(settings, stage) for stage in (
+            "tone_strength", "matte_strength", "dodge_burn", "heal_strength",
+        )):
             return rgb.copy()
-        ready = masks if masks is not None else self.skin_masks(rgb)
+        split_gender = bool(getattr(settings, "split_gender", False))
+        ready = masks if masks is not None else self.skin_masks(rgb, include_gender=split_gender)
+        if split_gender and not ready.gender_ready:
+            ready = self.ensure_gender_masks(rgb, ready)
         if np.count_nonzero(ready.skin) < 300:
             return rgb.copy()
         active_cache = cache if cache is not None else RetouchCache()
@@ -472,18 +665,29 @@ class SkinRetoucher:
         result = rgb.copy()
         if stale is not None and stale():
             return None
-        if heal > 0.0 and active_cache.heal is not None:
+
+        def field(stage: str) -> StrengthField:
+            base, male, female = stage_strengths(settings, stage)
+            return StrengthField(
+                base, male, female, ready.male_mask, ready.female_mask,
+            )
+
+        heal = field("heal_strength")
+        if heal.maximum > 0.0 and active_cache.heal is not None:
             blend_heal(result, active_cache.heal.image, active_cache.heal.mask, heal)
             if stale is not None and stale():
                 return None
-        if matte > 0.0 and active_cache.mattifier is not None:
+        matte = field("matte_strength")
+        if matte.maximum > 0.0 and active_cache.mattifier is not None:
             blend_mattifier(result, active_cache.mattifier, matte)
             if stale is not None and stale():
                 return None
-        if dodge > 0.0 and active_cache.dodge is not None:
+        dodge = field("dodge_burn")
+        if dodge.maximum > 0.0 and active_cache.dodge is not None:
             apply_dodge_burn_mask(result, active_cache.dodge, dodge, ready.skin)
             if stale is not None and stale():
                 return None
-        if tone > 0.0 and active_cache.tone is not None:
+        tone = field("tone_strength")
+        if tone.maximum > 0.0 and active_cache.tone is not None:
             apply_skin_tone_layer(result, active_cache.tone, tone, ready.skin)
         return result
