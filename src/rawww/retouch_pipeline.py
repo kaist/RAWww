@@ -32,6 +32,7 @@ from .retouch_models import (
     apply_dodge_burn_mask,
     apply_skin_tone_layer,
     blend_mattifier,
+    blend_normal_layer,
     classify_gender,
     prepare_layers,
 )
@@ -44,8 +45,21 @@ class RetouchSettings:
     tone_strength: float = 0.50
     matte_strength: float = 0.0
     dodge_burn: float = 0.0
-    # Сила этапа «Дефекты кожи» (Retouch4me Heal): 0 — этап не запускается.
+    # Сила этапа «Дефекты кожи» (Heal): 0 — этап не запускается.
     heal_strength: float = 1.0
+    # Clean Backdrop (очистка фона): сила Alpha1, масштаб загрязнений,
+    # Automask и MaskNotSkin. Нулевая сила выключает этап и модель не грузится.
+    # MaskNotSkin включён по умолчанию: кожа и волосы защищены от эффекта.
+    clean_strength: float = 0.0
+    clean_scale: str = "large"
+    clean_automask: bool = True
+    clean_mask_not_skin: bool = True
+    # Fabric (разглаживание одежды): сила Alpha1, всегда автоматический
+    # масштаб и MaskNotSkin. Эффект по умолчанию ограничен маской одежды,
+    # чтобы не затрагивать фон; дополнительные переключатели не нужны.
+    fabric_strength: float = 0.0
+    fabric_scale: str = "auto"
+    fabric_mask_not_skin: bool = True
     # Тон и цвет кадра идут после ретуши кожи: -1..1, где 0 — без изменений.
     brightness: float = 0.0
     contrast: float = 0.0
@@ -91,6 +105,11 @@ class SkinMasks:
     # Пол и маски пола считаются лениво, только когда включено разделение:
     # при выключенном чекбоксе модель пола не запускается вообще.
     gender_ready: bool = False
+    # clothes — мягкая маска одежды (класс 4 сегментатора): Fabric работает
+    # только в ней, чтобы не затрагивать фон. protected — объединение кожи,
+    # волос и деталей лица для MaskNotSkin; обе маски 0..255 в размере кадра.
+    clothes: np.ndarray | None = None
+    protected: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +232,9 @@ MASK_SIDE = 1600
 # (4, 5, 6), серьги (9), рот с губами и зубами (11, 12, 13), ожерелье (15),
 # одежда (16), волосы и головной убор (17, 18).
 _GUARD_LABELS = (2, 3, 4, 5, 6, 9, 11, 12, 13, 15, 16, 17, 18)
+# Для защиты от Fabric/Clean волосы и детали лица защищаются отдельно, а
+# одежда (16) сюда не входит: её как раз и нужно разглаживать.
+_FACE_PROTECT_LABELS = (2, 3, 4, 5, 6, 9, 11, 12, 13, 15, 17, 18)
 
 
 def _guard_dilation(softness: float) -> int:
@@ -259,7 +281,7 @@ def crop_masks(masks: SkinMasks, box: tuple[float, float, float, float], target:
         for face in masks.faces
     )
 
-    def crop_gender(values: np.ndarray | None) -> np.ndarray | None:
+    def crop_map(values: np.ndarray | None) -> np.ndarray | None:
         if values is None:
             return None
         return np.asarray(
@@ -272,10 +294,12 @@ def crop_masks(masks: SkinMasks, box: tuple[float, float, float, float], target:
         face_area,
         masks.face_scale * target[0] / width,
         faces,
-        crop_gender(masks.male_mask),
-        crop_gender(masks.female_mask),
+        crop_map(masks.male_mask),
+        crop_map(masks.female_mask),
         masks.face_genders,
         masks.gender_ready,
+        crop_map(masks.clothes),
+        crop_map(masks.protected),
     )
 
 
@@ -353,11 +377,7 @@ class SkinRetoucher:
         face_parser = models_dir / "face_parsing_resnet18.onnx"
         self._runner = ModelRunner(models_dir, threads=threads)
         missing = [path.name for path in (segmenter, face_parser) if not path.is_file()]
-        missing.extend(
-            self._runner.missing(
-                ("heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn", "gender")
-            )
-        )
+        missing.extend(self._runner.missing())
         if missing:
             raise RuntimeError("Не найдены ONNX-модели: " + ", ".join(missing))
         options = ort.SessionOptions()
@@ -409,6 +429,8 @@ class SkinRetoucher:
             female_mask,
             face_genders,
             True,
+            masks.clothes,
+            masks.protected,
         )
 
     def _skin_masks(
@@ -422,20 +444,38 @@ class SkinRetoucher:
         np.ndarray | None,
         tuple[str, ...],
         bool,
+        np.ndarray,
+        np.ndarray,
     ]:
         height, width = rgb.shape[:2]
         resized = np.asarray(Image.fromarray(rgb).resize((256, 256), Image.Resampling.BILINEAR), dtype=np.float32) / 255
         logits = self._segmenter.run(None, {self._segmenter_input: resized[None]})[0][0]
         classes = np.argmax(logits, axis=-1)
+        # selfie_multiclass_256x256: 0 фон, 1 волосы, 2/3 кожа тела/лица,
+        # 4 одежда, 5 аксессуары. Кожа и волосы защищаются от Clean/Fabric,
+        # а Fabric ограничивается только областью одежды, чтобы не трогать фон.
         selected = np.where((classes == 2) | (classes == 3), 255, 0).astype(np.uint8)
         binary = Image.fromarray(selected).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+        hair_selected = np.where(classes == 1, 255, 0).astype(np.uint8)
+        clothes_selected = np.where(classes == 4, 255, 0).astype(np.uint8)
         # Вся арифметика масок идёт на рабочем холсте: сама маска родом из
         # сеток 256 и 512 пикселей, так что размывать и склеивать её на полном
         # кадре в десятки мегапикселей значит платить за точность, которой там нет.
         canvas = self._canvas(width, height)
+        softness = max(1.4, min(canvas) * .0028)
         binary = binary.resize(canvas, Image.Resampling.NEAREST)
-        skin_image = binary.filter(ImageFilter.GaussianBlur(max(1.4, min(canvas) * .0028)))
-        face_skin, face_coverage, face_area, face_scale, faces = self._facial_masks(rgb, canvas)
+        skin_image = binary.filter(ImageFilter.GaussianBlur(softness))
+        hair_image = (
+            Image.fromarray(hair_selected, "L")
+            .resize(canvas, Image.Resampling.NEAREST)
+            .filter(ImageFilter.MaxFilter(3))
+            .filter(ImageFilter.GaussianBlur(softness))
+        )
+        clothes_binary = Image.fromarray(clothes_selected, "L").filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+        clothes_image = (
+            clothes_binary.resize(canvas, Image.Resampling.NEAREST).filter(ImageFilter.GaussianBlur(softness))
+        )
+        face_skin, face_coverage, face_area, face_scale, faces, face_protect = self._facial_masks(rgb, canvas)
         if face_skin is not None and face_coverage is not None:
             # Сегментатор человека не различает детали лица. Внутри рамки лица его
             # ответ заменяется семантической маской, иначе губы и белки глаз иногда
@@ -443,7 +483,21 @@ class SkinRetoucher:
             coverage = face_coverage.astype(np.float32) / 255.0
             merged = np.asarray(skin_image, dtype=np.float32) * (1.0 - coverage) + face_skin.astype(np.float32)
             skin_image = Image.fromarray(np.clip(merged, 0, 255).astype(np.uint8), "L")
+        protected_canvas = np.maximum(
+            np.asarray(skin_image, dtype=np.uint8),
+            np.asarray(hair_image, dtype=np.uint8),
+        )
+        if face_protect is not None:
+            protected_canvas = np.maximum(protected_canvas, np.asarray(face_protect, dtype=np.uint8))
         skin = np.asarray(skin_image.resize((width, height), Image.Resampling.BILINEAR), dtype=np.uint8)
+        protected = np.asarray(
+            Image.fromarray(protected_canvas, "L").resize((width, height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        clothes = np.asarray(
+            clothes_image.resize((width, height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
         if face_area is not None:
             face_area = _resize_map(face_area, (width, height), Image.Resampling.BILINEAR)
         if include_gender:
@@ -462,6 +516,8 @@ class SkinRetoucher:
             female_mask,
             face_genders,
             include_gender,
+            clothes,
+            protected,
         )
 
     def _gender_masks(
@@ -518,7 +574,14 @@ class SkinRetoucher:
 
     def _facial_masks(
         self, rgb: np.ndarray, canvas: tuple[int, int]
-    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, float, tuple[tuple[float, float, float, float], ...]]:
+    ) -> tuple[
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+        float,
+        tuple[tuple[float, float, float, float], ...],
+        np.ndarray | None,
+    ]:
         """Уточняет кожу лица по классам и сообщает характерный размер лица.
 
         Лендмарки/детектор используются только для быстрого поиска и кадрирования
@@ -529,22 +592,25 @@ class SkinRetoucher:
 
         Разбор лица идёт по кропу оригинала, а маски собираются на холсте
         `canvas`: ответ парсинга всё равно приходит сеткой 512 пикселей.
+        Возвращает также защитную маску волос и деталей лица для Clean/Fabric.
         """
         try:
             from .face_analysis import _detect
 
             boxes, _landmarks, _scores = _detect(Image.fromarray(rgb), threshold=.55)
         except Exception:
-            return None, None, None, 0.0, ()
+            return None, None, None, 0.0, (), None
         if not len(boxes):
-            return None, None, None, 0.0, ()
+            return None, None, None, 0.0, (), None
         width, height = rgb.shape[1], rgb.shape[0]
         share = min(canvas[0] / width, canvas[1] / height)
         parsed_skin = Image.new("L", canvas, 0)
         parsed_guard = Image.new("L", canvas, 0)
+        parsed_protect = Image.new("L", canvas, 0)
         coverage = Image.new("L", canvas, 0)
         skin_draw = ImageDraw.Draw(parsed_skin)
         guard_draw = ImageDraw.Draw(parsed_guard)
+        protect_draw = ImageDraw.Draw(parsed_protect)
         coverage_draw = ImageDraw.Draw(coverage)
         image = Image.fromarray(rgb, "RGB")
         widths: list[float] = []
@@ -592,11 +658,17 @@ class SkinRetoucher:
             # Запретные классы держим отдельной маской, иначе мягкий край кожи
             # наползает на них при размытии.
             crop_guard = np.where(np.isin(labels, _GUARD_LABELS), 255, 0).astype(np.uint8)
+            crop_protect = np.where(np.isin(labels, _FACE_PROTECT_LABELS), 255, 0).astype(np.uint8)
             place = (round(x0 * share), round(y0 * share))
             box_size = (max(1, round(x1 * share) - place[0]), max(1, round(y1 * share) - place[1]))
             restored = Image.fromarray(crop_skin).resize(box_size, Image.Resampling.NEAREST)
             skin_draw.bitmap(place, restored, fill=255)
             guard_draw.bitmap(place, Image.fromarray(crop_guard).resize(box_size, Image.Resampling.NEAREST), fill=255)
+            protect_draw.bitmap(
+                place,
+                Image.fromarray(crop_protect).resize(box_size, Image.Resampling.NEAREST),
+                fill=255,
+            )
             coverage_draw.rectangle((place[0], place[1], place[0] + box_size[0], place[1] + box_size[1]), fill=255)
             widths.append(face_width)
             faces.append(face_box)
@@ -612,12 +684,17 @@ class SkinRetoucher:
             dtype=np.float32,
         )
         skin = np.clip(guarded * (1.0 - guard / 255.0), 0, 255).astype(np.uint8)
+        protect = np.asarray(
+            parsed_protect.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(softness)),
+            dtype=np.uint8,
+        )
         return (
             skin,
             np.asarray(coverage.filter(ImageFilter.GaussianBlur(softness)), dtype=np.uint8),
             skin.astype(np.float32) / 255.0,
             float(np.median(widths)) if widths else 0.0,
             tuple(faces),
+            protect,
         )
 
 
@@ -734,22 +811,39 @@ class SkinRetoucher:
         cache: RetouchCache | None = None,
         stale=None,
     ) -> np.ndarray | None:
-        """Выполняет этапы по коже в порядке Arams: Heal → Mattifier → D&B → Skin Tone.
+        """Выполняет этапы в порядке Arams: Clean → Heal → Fabric → Mattifier → D&B → Skin Tone.
 
         `cache` переживает смену ползунков в предпросмотре: готовые слои не
-        пересчитываются, пока не изменился кадр или базис Heal. Возвращает
-        `None`, если вызов прерван устаревшим запросом (`stale()`).
+        пересчитываются, пока не изменился кадр, базис предыдущих этапов или
+        параметры масштаба Clean/Fabric. Возвращает `None`, если вызов прерван
+        устаревшим запросом (`stale()`).
         """
-        if not any(stage_active(settings, stage) for stage in (
-            "tone_strength", "matte_strength", "dodge_burn", "heal_strength",
-        )):
+        stage_names = (
+            "clean_strength", "heal_strength", "fabric_strength",
+            "tone_strength", "matte_strength", "dodge_burn",
+        )
+        if not any(stage_active(settings, stage) for stage in stage_names):
             return rgb.copy()
+        clean_active = stage_active(settings, "clean_strength")
+        fabric_active = stage_active(settings, "fabric_strength")
+        skin_stage_active = any(
+            stage_active(settings, stage)
+            for stage in ("tone_strength", "matte_strength", "dodge_burn", "heal_strength")
+        )
+        need_skin_mask = (
+            skin_stage_active
+            or (clean_active and bool(getattr(settings, "clean_mask_not_skin", True)))
+            or fabric_active
+        )
         split_gender = bool(getattr(settings, "split_gender", False))
-        ready = masks if masks is not None else self.skin_masks(rgb, include_gender=split_gender)
-        if split_gender and not ready.gender_ready:
-            ready = self.ensure_gender_masks(rgb, ready)
-        if np.count_nonzero(ready.skin) < 300:
-            return rgb.copy()
+        ready: SkinMasks | None = None
+        if masks is not None or need_skin_mask:
+            ready = masks if masks is not None else self.skin_masks(rgb, include_gender=split_gender)
+            if split_gender and not ready.gender_ready:
+                ready = self.ensure_gender_masks(rgb, ready)
+            if skin_stage_active and not (clean_active or fabric_active):
+                if np.count_nonzero(ready.skin) < 300:
+                    return rgb.copy()
         active_cache = cache if cache is not None else RetouchCache()
         if not prepare_layers(self._runner, rgb, ready, settings, active_cache, stale=stale):
             return None
@@ -757,15 +851,38 @@ class SkinRetoucher:
         if stale is not None and stale():
             return None
 
+        male_mask = ready.male_mask if ready is not None else None
+        female_mask = ready.female_mask if ready is not None else None
+        skin = ready.skin if ready is not None else None
+        protected = ready.protected if ready is not None and ready.protected is not None else skin
+        clothes = ready.clothes if ready is not None else None
+
         def field(stage: str) -> StrengthField:
             base, male, female = stage_strengths(settings, stage)
-            return StrengthField(
-                base, male, female, ready.male_mask, ready.female_mask,
-            )
+            return StrengthField(base, male, female, male_mask, female_mask)
 
+        clean = field("clean_strength")
+        if clean.maximum > 0.0 and active_cache.clean is not None:
+            blend_normal_layer(
+                result, active_cache.clean, clean,
+                exclude_skin=bool(getattr(settings, "clean_mask_not_skin", True)),
+                skin=protected,
+            )
+            if stale is not None and stale():
+                return None
         heal = field("heal_strength")
         if heal.maximum > 0.0 and active_cache.heal is not None:
             blend_heal(result, active_cache.heal.image, active_cache.heal.mask, heal)
+            if stale is not None and stale():
+                return None
+        fabric = field("fabric_strength")
+        if fabric.maximum > 0.0 and active_cache.fabric is not None:
+            blend_normal_layer(
+                result, active_cache.fabric, fabric,
+                exclude_skin=bool(getattr(settings, "fabric_mask_not_skin", True)),
+                skin=protected,
+                restrict=clothes,
+            )
             if stale is not None and stale():
                 return None
         matte = field("matte_strength")
@@ -775,10 +892,14 @@ class SkinRetoucher:
                 return None
         dodge = field("dodge_burn")
         if dodge.maximum > 0.0 and active_cache.dodge is not None:
-            apply_dodge_burn_mask(result, active_cache.dodge, dodge, ready.skin)
+            if skin is None:
+                raise RuntimeError("для Dodge & Burn нужна маска кожи")
+            apply_dodge_burn_mask(result, active_cache.dodge, dodge, skin)
             if stale is not None and stale():
                 return None
         tone = field("tone_strength")
         if tone.maximum > 0.0 and active_cache.tone is not None:
-            apply_skin_tone_layer(result, active_cache.tone, tone, ready.skin)
+            if skin is None:
+                raise RuntimeError("для Skin Tone нужна маска кожи")
+            apply_skin_tone_layer(result, active_cache.tone, tone, skin)
         return result

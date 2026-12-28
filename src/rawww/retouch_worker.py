@@ -488,11 +488,17 @@ def _batch(
     workers = _frame_workers(
         neural=any(
             stage_active(settings, stage)
-            for stage in ("heal_strength", "tone_strength", "matte_strength", "dodge_burn")
+            for stage in (
+                "clean_strength", "heal_strength", "fabric_strength",
+                "tone_strength", "matte_strength", "dodge_burn",
+            )
         ),
         megapixels=_batch_megapixels(tasks),
-        gpu=any(getattr(getattr(retoucher, name, None), "gpu", False)
-                for name in ("_segmenter", "_face_parser")),
+        gpu=(
+            any(getattr(getattr(retoucher, name, None), "gpu", False)
+                for name in ("_segmenter", "_face_parser"))
+            or bool(getattr(getattr(retoucher, "_runner", None), "has_gpu", False))
+        ),
     )
     stopped = False
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="retouch-frame") as executor:

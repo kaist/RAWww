@@ -131,7 +131,7 @@ def _round_half_up(value: float) -> int:
 
 
 def inverse_soft_light(base: np.ndarray, target: np.ndarray) -> np.ndarray:
-    """Обратная к Retouch4me soft-light: значение слоя L (0..1) для target.
+    """Обратная к soft-light ретуши: значение слоя L (0..1) для target.
 
     Формула совпадает с `inverse_soft_light` в `engine/retouch/src/finish.rs`.
     """

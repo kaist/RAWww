@@ -15,10 +15,10 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QProcess, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QFrame, QGraphicsPixmapItem,
-    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSlider, QStackedWidget, QToolButton, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame,
+    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import lut_library
@@ -136,6 +136,25 @@ class GenderTabs(QWidget):
         for index, (button, name) in enumerate(zip(self._buttons, self._icon_names)):
             color = "#ffffff" if index == self._current else "#aab4c0"
             button.setIcon(_fomantic_icon(name, 15, color))
+
+
+class RetouchComboBox(QComboBox):
+    """Выпадающий список панели ретуши с собственной стрелкой.
+
+    Fusion с таблицей стилей не рисует стандартный треугольник у QComboBox,
+    поэтому рисуем аккуратный шеврон сами — иначе список выглядит как поле ввода.
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(170, 180, 192, 235), 1.6))
+        center_x = self.width() - 12
+        center_y = self.height() // 2
+        painter.drawLine(center_x - 4, center_y - 2, center_x, center_y + 2)
+        painter.drawLine(center_x, center_y + 2, center_x + 4, center_y - 2)
+        painter.end()
 
 
 class RetouchPreviewView(QGraphicsView):
@@ -426,8 +445,10 @@ class BatchRetouchDialog(QDialog):
         scroll.setWidget(stages)
         layout.addWidget(scroll, 1)
 
-        # Панель разбита на блоки в том же порядке, в каком идут этапы
-        # обработки: кожа → цвет → световые эффекты → таблица LUT → зерно.
+        # Панель разбита на блоки: кожа → одежда → очистка фона → цвет →
+        # эффекты → LUT → зерно. Вычислительный порядок слоёв остаётся как в
+        # Arams (Clean Backdrop → Heal → Fabric), но визуально очистка фона
+        # стоит ниже одежды по решению владельца.
         skin = self._group(inner, _("РЕТУШЬ КОЖИ"))
         self.split_gender = SettingsCheckBox(_("Разделять по полу"))
         self.split_gender.setObjectName("batchResizeOption")
@@ -438,7 +459,7 @@ class BatchRetouchDialog(QDialog):
         self.tone = self._slider(all_layout, _("Выравнивание тона"), "retouch/tone_strength", 50)
         self.matte = self._slider(all_layout, _("Матирование"), "retouch/matte_strength", 0)
         self.dodge = self._slider(all_layout, _("Dodge & Burn"), "retouch/dodge_burn", 0)
-        # Отдельный выключатель «Дефектов кожи» (Retouch4me Heal) не нужен:
+        # Отдельный выключатель «Дефектов кожи» (Heal) не нужен:
         # ноль на ползунке и есть выключенный этап, воркер тогда его не запускает.
         self.heal_strength = self._slider(all_layout, _("Дефекты кожи"), "retouch/heal_strength", 100)
         self.gender_tabs.addTab(all_page, "users", _("Все лица"))
@@ -451,6 +472,20 @@ class BatchRetouchDialog(QDialog):
         skin.addWidget(self.gender_tabs)
         self.split_gender.toggled.connect(self._split_gender_toggled)
         self._set_split_gender_visible(self.split_gender.isChecked())
+
+        fabric = self._group(inner, _("Разгладить одежду"))
+        self.fabric_strength = self._slider(fabric, _("Сила"), "retouch/fabric_strength", 0)
+
+        clean = self._group(inner, _("ОЧИСТКА ФОНА"))
+        self.clean_strength = self._slider(clean, _("Сила"), "retouch/clean_strength", 0)
+        self.clean_scale = self._combo(
+            clean, _("Размер загрязнений"), "retouch/clean_scale", "large",
+            (
+                ("large", _("Крупные загрязнения")),
+                ("medium", _("Средние загрязнения")),
+                ("small", _("Мелкие загрязнения")),
+            ),
+        )
 
         colour = self._group(inner, _("ЦВЕТ"))
         self.brightness = self._slider(colour, _("Яркость"), "retouch/brightness", 0, minimum=-100)
@@ -695,8 +730,51 @@ class BatchRetouchDialog(QDialog):
         slider.setValue(self._settings.value(key, default, int))
         return slider
 
+    def _combo(
+        self,
+        layout: QVBoxLayout,
+        label: str | None,
+        key: str,
+        default: str,
+        items,
+    ) -> QComboBox:
+        combo = RetouchComboBox()
+        combo.setObjectName("batchRetouchCombo")
+        # Длинные варианты не должны распирать узкую панель: ширина списка
+        # ограничена минимальным числом символов, а сам он занимает всю строку.
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        combo.setMinimumWidth(0)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        for value, text in items:
+            combo.addItem(text, value)
+        stored = self._settings.value(key, default, str)
+        index = combo.findData(stored)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        if label is not None:
+            caption = QLabel(label)
+            caption.setObjectName("batchRetouchSliderLabel")
+            layout.addWidget(caption)
+        layout.addWidget(combo)
+        combo.currentIndexChanged.connect(
+            lambda _index, name=key, widget=combo: self._combo_changed(name, widget)
+        )
+        return combo
+
+    def _combo_changed(self, key: str, combo: QComboBox) -> None:
+        self._settings.setValue(key, combo.currentData())
+        self._queue_exact_preview()
+
     def _options(self) -> dict:
         values = {
+            "clean_strength": self.clean_strength.value() / 100,
+            "clean_scale": self.clean_scale.currentData(),
+            # Automask и MaskNotSkin всегда включены; у Fabric масштаб всегда Auto.
+            "clean_automask": True,
+            "clean_mask_not_skin": True,
+            "fabric_strength": self.fabric_strength.value() / 100,
+            "fabric_scale": "auto",
+            "fabric_mask_not_skin": True,
             "tone_strength": self.tone.value() / 100,
             "matte_strength": self.matte.value() / 100,
             "dodge_burn": self.dodge.value() / 100,
@@ -926,18 +1004,18 @@ class BatchRetouchDialog(QDialog):
             self.output.setCursorPosition(0)
 
     def _queue_preview(self) -> None:
-        if not self._batch_running:
+        if not self._closed and not self._batch_running:
             self._preview_timer.start(_PREVIEW_DELAY)
 
     def _queue_exact_preview(self) -> None:
         # Отпущенный ползунок и выбор файла — законченное действие: ждать
         # задержку дребезга нечего. Интервал задаётся явно, иначе короткий
         # запуск остался бы интервалом таймера и для следующих запросов.
-        if not self._batch_running:
+        if not self._closed and not self._batch_running:
             self._preview_timer.start(1)
 
     def _start_preview(self) -> None:
-        if self._batch_running:
+        if self._closed or self._batch_running:
             return
         if any(slider.isSliderDown() for slider in self._sliders):
             # Пока палец на ползунке, воркеру ничего не отдаём: расчёт

@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-28 13:23+0300\n"
+"POT-Creation-Date: 2026-12-28 14:42+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: en\n"
@@ -2083,6 +2083,24 @@ msgstr "Skin defects"
 
 msgid "Все лица"
 msgstr "All faces"
+
+msgid "Разгладить одежду"
+msgstr "Smooth clothes"
+
+msgid "ОЧИСТКА ФОНА"
+msgstr "CLEAN BACKDROP"
+
+msgid "Размер загрязнений"
+msgstr "Dirt size"
+
+msgid "Крупные загрязнения"
+msgstr "Large dirt"
+
+msgid "Средние загрязнения"
+msgstr "Medium dirt"
+
+msgid "Мелкие загрязнения"
+msgstr "Small dirt"
 
 msgid "ЦВЕТ"
 msgstr "COLOR"

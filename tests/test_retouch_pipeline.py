@@ -35,12 +35,21 @@ from rawww.retouch_models import (
     MattifierLayer,
     ModelRunner,
     RetouchCache,
+    RgbaLayer,
     SkinToneLayer,
     apply_dodge_burn_mask,
     apply_skin_tone_layer,
     blend_mattifier,
+    blend_normal_layer,
+    build_layer_alpha,
     classify_gender,
+    clean_backdrop_layer,
+    clean_tile_scale,
+    fabric_auto_mode,
+    fabric_layer,
+    fabric_tile_scale,
     gender_input,
+    prepare_layers,
 )
 from rawww.retouch_pipeline import (
     RetouchSettings,
@@ -145,7 +154,7 @@ class FacialMaskTest(unittest.TestCase):
             "rawww.face_analysis._detect",
             return_value=(np.array([[0.0, 0.0, size, size]]), None, None),
         ):
-            skin, _coverage, _area, _scale, _faces = retoucher._facial_masks(rgb, (size, size))
+            skin, _coverage, _area, _scale, _faces, _protect = retoucher._facial_masks(rgb, (size, size))
 
         weights = skin.astype(np.float32) / 255
         self.assertGreater(weights[labels == 1].mean(), .8)
@@ -160,9 +169,11 @@ class FacialMaskTest(unittest.TestCase):
         rgb = np.zeros((100, 120, 3), dtype=np.uint8)
         boxes = np.array([[200.0, 20.0, 240.0, 70.0], [-80.0, 20.0, -40.0, 70.0]])
         with mock.patch("rawww.face_analysis._detect", return_value=(boxes, None, None)):
-            skin, coverage, _area, scale, faces = retoucher._facial_masks(rgb, (100, 100))
+            skin, coverage, _area, scale, faces, protect = retoucher._facial_masks(rgb, (100, 100))
         self.assertEqual(int(skin.max()), 0)
         self.assertEqual(int(coverage.max()), 0)
+        self.assertIsNotNone(protect)
+        self.assertEqual(int(protect.max()), 0)
         self.assertEqual(scale, 0.0)
         self.assertEqual(faces, ())
         retoucher._face_parser.run.assert_not_called()
@@ -182,9 +193,14 @@ class MaskCropTest(unittest.TestCase):
         female = np.zeros((100, 100), dtype=np.uint8)
         male[20:40, 20:40] = 255
         female[60:80, 60:80] = 255
+        clothes = np.zeros((100, 100), dtype=np.uint8)
+        clothes[30:60, 30:60] = 255
+        protected = np.zeros((100, 100), dtype=np.uint8)
+        protected[30:60, 30:60] = 255
         masks = SkinMasks(
             np.full((100, 100), 255, dtype=np.uint8), None, 40.0,
             ((30.0, 40.0, 70.0, 90.0),), male, female, ("male",),
+            clothes=clothes, protected=protected,
         )
         cropped = retouch_pipeline.crop_masks(masks, (20.0, 20.0, 70.0, 70.0), (100, 100))
         self.assertEqual(cropped.face_genders, ("male",))
@@ -194,6 +210,11 @@ class MaskCropTest(unittest.TestCase):
         self.assertEqual(int(cropped.male_mask[50, 50]), 0)
         self.assertEqual(int(cropped.female_mask[50, 50]), 0)
         self.assertEqual(int(cropped.female_mask[90, 90]), 255)
+        self.assertIsNotNone(cropped.clothes)
+        self.assertIsNotNone(cropped.protected)
+        self.assertGreater(int(cropped.clothes[30, 30]), 200)
+        self.assertGreater(int(cropped.protected[30, 30]), 200)
+        self.assertEqual(int(cropped.clothes[90, 90]), 0)
 
 
 class GenderStrengthTest(unittest.TestCase):
@@ -437,8 +458,251 @@ class LayerMathTest(unittest.TestCase):
         self.assertGreaterEqual(y1, 40)
 
 
+class CleanFabricAlgorithmTest(unittest.TestCase):
+    """Fabric и Clean Backdrop: масштабы, маска слоя и смешивание Normal."""
+
+    class _FakeRunner:
+        def __init__(self, aux=None, main=None):
+            self.aux = aux
+            self.main = main
+            self.calls: list[tuple[str, tuple[int, ...]]] = []
+
+        def run_image(self, key, tensor):
+            self.calls.append((key, tuple(tensor.shape)))
+            if key in ("clean_aux", "fabric_aux"):
+                return [np.asarray(self.aux if self.aux is not None else 0.0, dtype=np.float32)]
+            if self.main is not None:
+                return [self.main(tensor)]
+            return [tensor.copy()]
+
+    def test_scale_parameters_match_plugin(self) -> None:
+        self.assertEqual(
+            [clean_tile_scale(name) for name in ("large", "medium", "small")],
+            [3, 2, 1],
+        )
+        self.assertEqual(clean_tile_scale("unknown"), 3)
+        self.assertEqual(
+            [fabric_auto_mode(value) for value in (0.3, 0.14, 0.1, 0.0005)],
+            [1, 3, 3, 1],
+        )
+        self.assertEqual(
+            [fabric_tile_scale(2000, 2000, name) for name in ("closeup", "half_length", "full_length")],
+            [4, 2, 1],
+        )
+        self.assertEqual(
+            [fabric_tile_scale(3000, 2000, name) for name in ("closeup", "half_length", "full_length")],
+            [5, 2, 1],
+        )
+        self.assertEqual(fabric_tile_scale(4000, 6000, "closeup"), 10)
+        self.assertEqual(fabric_tile_scale(4000, 6000, "auto", 0.219), 5)
+        self.assertEqual(fabric_tile_scale(4000, 6000, "auto", 0.3), 10)
+        self.assertEqual(fabric_tile_scale(4000, 6000, "auto", 0.1), 3)
+        self.assertEqual(fabric_tile_scale(40, 30, "closeup"), 1)
+        self.assertEqual(fabric_tile_scale(100000, 100000, "closeup"), 25)
+
+    def test_layer_alpha_repeats_plugin_boundary_quirk(self) -> None:
+        active = np.zeros((5, 5), dtype=bool)
+        active[1, 1] = True
+        alpha = build_layer_alpha(active)
+        # Внутри активного пикселя 255.
+        self.assertEqual(int(alpha[1, 1]), 255)
+        # Плоский цикл плагина начинается с индекса W+1: верхняя строка и
+        # левый сосед (1,0) с индексом 5 в него не попадают, а (1,2)/(2,1) — да.
+        self.assertEqual(int(alpha[0, 1]), 0)
+        self.assertEqual(int(alpha[1, 0]), 0)
+        self.assertEqual(int(alpha[1, 2]), 252)
+        self.assertEqual(int(alpha[2, 1]), 252)
+        self.assertEqual(int(alpha[2, 0]), 0)
+        self.assertEqual(int(alpha[4, 4]), 0)
+
+    def test_normal_blend_strength_alpha_and_skin_exclusion(self) -> None:
+        target = np.full((2, 3, 3), 100, dtype=np.uint8)
+        layer = RgbaLayer(
+            np.array([
+                [[200, 10, 20], [200, 10, 20], [200, 10, 20]],
+                [[200, 10, 20], [200, 10, 20], [200, 10, 20]],
+            ], dtype=np.uint8),
+            np.array([[255, 0, 252], [255, 0, 255]], dtype=np.uint8),
+        )
+        blend_normal_layer(target, layer, 1.0)
+        self.assertEqual(target[0, 0].tolist(), [200, 10, 20])
+        self.assertEqual(target[0, 1].tolist(), [100, 100, 100])
+        self.assertEqual(target[0, 2, 0], int(np.floor(100 + (200 - 100) * 252 / 255 + 0.5)))
+        # Нулевая сила не меняет кадр.
+        keep = np.full((2, 3, 3), 90, dtype=np.uint8)
+        blend_normal_layer(keep, layer, 0.0)
+        self.assertTrue(np.array_equal(keep, np.full((2, 3, 3), 90, dtype=np.uint8)))
+        # MaskNotSkin защищает пиксели кожи (skin=255) и оставляет остальные.
+        protected = np.full((2, 3, 3), 100, dtype=np.uint8)
+        skin = np.array([[255, 255, 128], [0, 0, 0]], dtype=np.uint8)
+        blend_normal_layer(protected, layer, 1.0, exclude_skin=True, skin=skin)
+        self.assertTrue(np.array_equal(protected[0, 0], np.full(3, 100, dtype=np.uint8)))
+        self.assertEqual(protected[1, 0].tolist(), [200, 10, 20])
+        # Половинная кожа ослабляет вес вдвое.
+        self.assertLess(int(protected[0, 2, 0]), 200)
+        self.assertGreater(int(protected[0, 2, 0]), 100)
+        # Маска области (одежда): 0 защищает фон, 255 пропускает.
+        region = np.full((2, 3, 3), 100, dtype=np.uint8)
+        restrict = np.array([[0, 255, 128], [255, 255, 255]], dtype=np.uint8)
+        blend_normal_layer(region, layer, 1.0, restrict=restrict)
+        self.assertTrue(np.array_equal(region[0, 0], np.full(3, 100, dtype=np.uint8)))
+        self.assertEqual(region[1, 0].tolist(), [200, 10, 20])
+        self.assertLess(int(region[0, 2, 0]), 200)
+        self.assertGreater(int(region[0, 2, 0]), 100)
+
+    def test_clean_backdrop_medium_identity_and_subject_mask(self) -> None:
+        runner = self._FakeRunner()
+        rgb = np.full((70, 90, 3), 120, dtype=np.uint8)
+        layer = clean_backdrop_layer(runner, rgb, scale="medium", automask=False)
+        self.assertEqual(runner.calls[0][0], "clean_backdrop")
+        self.assertEqual(runner.calls[0][1], (1, 3, 832, 832))
+        self.assertTrue(np.array_equal(layer.image, rgb))
+        self.assertEqual(int(layer.alpha.max()), 0)
+
+        # Automask=true: aux вызывается и его маска защищает субъект.
+        runner_aux = self._FakeRunner(aux=np.ones((1, 1, 256, 256), dtype=np.float32))
+        rgb_small = np.full((20, 30, 3), 150, dtype=np.uint8)
+        protected = clean_backdrop_layer(runner_aux, rgb_small, scale="small", automask=True)
+        self.assertEqual([name for name, _shape in runner_aux.calls], ["clean_aux", "clean_backdrop"])
+
+        # Основная модель возвращает нули: без Automask кадр очищается в ноль,
+        # а с маской субъекта 1.0 возвращается исходник.
+        zero_main = lambda tensor: np.zeros_like(tensor)
+        unprotected_runner = self._FakeRunner(main=zero_main)
+        unprotected = clean_backdrop_layer(unprotected_runner, rgb_small, scale="small", automask=False)
+        self.assertEqual(int(unprotected.image.max()), 0)
+        self.assertTrue((unprotected.alpha == 255).all())
+        masked_runner = self._FakeRunner(
+            aux=np.ones((1, 1, 256, 256), dtype=np.float32), main=zero_main,
+        )
+        masked = clean_backdrop_layer(masked_runner, rgb_small, scale="small", automask=True)
+        self.assertTrue(np.array_equal(masked.image, rgb_small))
+        self.assertEqual(int(masked.alpha.max()), 0)
+
+    def test_fabric_auto_uses_aux_and_identity_keeps_frame(self) -> None:
+        rgb = np.full((48, 64, 3), 130, dtype=np.uint8)
+        runner = self._FakeRunner(aux=np.array([[0.2]], dtype=np.float32))
+        layer = fabric_layer(runner, rgb, scale="auto")
+        self.assertEqual(
+            [name for name, _shape in runner.calls],
+            ["fabric_aux", "fabric_main"],
+        )
+        self.assertEqual(runner.calls[1][1], (1, 3, 832, 832))
+        self.assertTrue(np.array_equal(layer.image, rgb))
+        self.assertEqual(int(layer.alpha.max()), 0)
+
+    def test_prepare_layers_recomputes_only_affected_basis(self) -> None:
+        from rawww import retouch_models
+
+        rgb = np.full((8, 8, 3), 100, dtype=np.uint8)
+        masks = SkinMasks(np.full((8, 8), 255, dtype=np.uint8), None, 90.0)
+        layer = RgbaLayer(np.full_like(rgb, 120), np.full((8, 8), 255, dtype=np.uint8))
+
+        def make(**overrides):
+            values = dict(
+                clean_strength=.5, heal_strength=.5, fabric_strength=.5,
+                tone_strength=.5, matte_strength=0.0, dodge_burn=0.0,
+            )
+            values.update(overrides)
+            return RetouchSettings(**values)
+
+        calls: list[str] = []
+        cache = RetouchCache()
+        with mock.patch.object(
+            retouch_models, "clean_backdrop_layer",
+            side_effect=lambda *a: calls.append("clean") or layer,
+        ), mock.patch.object(
+            retouch_models, "heal_layer",
+            side_effect=lambda *a: calls.append("heal") or HealLayer(a[1].copy(), np.zeros((8, 8), dtype=np.uint8)),
+        ), mock.patch.object(
+            retouch_models, "fabric_layer",
+            side_effect=lambda *a: calls.append("fabric") or layer,
+        ), mock.patch.object(
+            retouch_models, "skin_tone_layer",
+            side_effect=lambda *a: calls.append("tone") or SkinToneLayer(1, 1, np.zeros((1, 1, 3), dtype=np.float32)),
+        ):
+            settings = make(clean_mask_not_skin=False)
+            self.assertTrue(prepare_layers(object(), rgb, masks, settings, cache))
+            self.assertEqual(calls, ["clean", "heal", "fabric", "tone"])
+            # Повторный вызов с теми же настройками не пересчитывает слои.
+            self.assertTrue(prepare_layers(object(), rgb, masks, settings, cache))
+            self.assertEqual(calls, ["clean", "heal", "fabric", "tone"])
+            # MaskNotSkin меняет базис зависимых этапов, но не сам слой Clean.
+            self.assertTrue(prepare_layers(object(), rgb, masks, make(clean_mask_not_skin=True), cache))
+            self.assertEqual(calls, ["clean", "heal", "fabric", "tone", "heal", "fabric", "tone"])
+            # Смена масштаба Fabric пересчитывает Fabric и слои кожи, но не Heal.
+            self.assertTrue(prepare_layers(object(), rgb, masks, make(clean_mask_not_skin=True, fabric_scale="closeup"), cache))
+            self.assertEqual(
+                calls,
+                ["clean", "heal", "fabric", "tone", "heal", "fabric", "tone", "fabric", "tone"],
+            )
+            # Смена масштаба Clean пересчитывает всё, начиная с Clean.
+            self.assertTrue(prepare_layers(
+                object(), rgb, masks,
+                make(clean_mask_not_skin=True, fabric_scale="closeup", clean_scale="small"),
+                cache,
+            ))
+            self.assertEqual(
+                calls,
+                [
+                    "clean", "heal", "fabric", "tone",
+                    "heal", "fabric", "tone",
+                    "fabric", "tone",
+                    "clean", "heal", "fabric", "tone",
+                ],
+            )
+
+    def test_mask_not_skin_flags_skip_skin_mask_computation_when_off(self) -> None:
+        # Через публичные настройки: выключенный MaskNotSkin у Clean не требует
+        # масок кожи, а по умолчанию оба MaskNotSkin включены.
+        defaults = RetouchSettings()
+        self.assertTrue(defaults.clean_mask_not_skin)
+        self.assertTrue(defaults.fabric_mask_not_skin)
+        retoucher = retouch_pipeline.SkinRetoucher.__new__(retouch_pipeline.SkinRetoucher)
+        retoucher._lut_cache = None
+        retoucher._lut_lock = threading.Lock()
+        retoucher._runner = object()
+        rgb = np.full((10, 10, 3), 120, dtype=np.uint8)
+        layer = RgbaLayer(np.full_like(rgb, 200), np.full((10, 10), 255, dtype=np.uint8))
+        settings = RetouchSettings(
+            tone_strength=0.0, matte_strength=0.0, dodge_burn=0.0, heal_strength=0.0,
+            clean_strength=1.0, fabric_strength=0.0, clean_mask_not_skin=False,
+        )
+        cache = RetouchCache(clean=layer)
+        with mock.patch.object(retouch_pipeline, "prepare_layers", return_value=True), \
+             mock.patch.object(retouch_pipeline.SkinRetoucher, "skin_masks", side_effect=AssertionError("не должна вызываться")):
+            result = retoucher.retouch_skin(rgb, settings, masks=None, cache=cache)
+        self.assertTrue(np.array_equal(result, np.full_like(rgb, 200)))
+
+    def test_segmentation_builds_clothes_and_protected_masks(self) -> None:
+        size = 256
+        labels = np.zeros((size, size), dtype=np.int64)
+        labels[10:60, 10:60] = 1      # волосы
+        labels[70:110, 10:60] = 2     # кожа тела
+        labels[120:220, 20:200] = 4   # одежда
+        logits = np.zeros((6, size, size), dtype=np.float32)
+        np.put_along_axis(logits, labels[None], 10.0, axis=0)
+        retoucher = retouch_pipeline.SkinRetoucher.__new__(retouch_pipeline.SkinRetoucher)
+        retoucher._segmenter_input = "input"
+        retoucher._segmenter = mock.Mock(
+            run=mock.Mock(return_value=[logits.transpose(1, 2, 0)[None]])
+        )
+        retoucher._facial_masks = mock.Mock(return_value=(None, None, None, 0.0, (), None))
+        rgb = np.zeros((size, size, 3), dtype=np.uint8)
+        masks = retoucher.skin_masks(rgb)
+        self.assertEqual(masks.clothes.shape, (size, size))
+        self.assertEqual(masks.protected.shape, (size, size))
+        self.assertGreater(int(masks.clothes[170, 100]), 200)
+        self.assertLess(int(masks.clothes[30, 30]), 50)
+        self.assertLess(int(masks.clothes[250, 250]), 50)
+        self.assertGreater(int(masks.protected[30, 30]), 150)
+        self.assertGreater(int(masks.protected[90, 30]), 150)
+        self.assertLess(int(masks.protected[170, 100]), 50)
+        self.assertLess(int(masks.protected[250, 250]), 50)
+
+
 class PipelineOrderTest(unittest.TestCase):
-    """Порядок слоёв Arams: Heal → Mattifier → Dodge Burn → Skin Tone."""
+    """Порядок слоёв Arams: Clean → Heal → Fabric → Mattifier → D&B → Skin Tone."""
 
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -457,23 +721,33 @@ class PipelineOrderTest(unittest.TestCase):
         calls: list[str] = []
         image = np.full((32, 32, 3), 120, dtype=np.uint8)
         masks = SkinMasks(np.full((32, 32), 255, dtype=np.uint8), None, 90.0)
+        clean_layer = RgbaLayer(image, np.ones((32, 32), dtype=np.uint8) * 255)
+        fabric_layer_value = RgbaLayer(image, np.ones((32, 32), dtype=np.uint8) * 255)
         cache = RetouchCache(
+            clean=clean_layer,
+            fabric=fabric_layer_value,
             heal=HealLayer(image, np.ones((32, 32), dtype=np.uint8) * 255),
             tone=SkinToneLayer(1, 1, np.zeros((1, 1, 3), dtype=np.float32)),
             mattifier=MattifierLayer(image, np.ones((32, 32), dtype=np.uint8) * 255),
             dodge=DodgeBurnLayer(1, 1, np.zeros((1, 1), dtype=np.float32)),
         )
         settings = RetouchSettings(
+            clean_strength=.5, fabric_strength=.5,
             tone_strength=.5, matte_strength=.5, dodge_burn=.5, heal_strength=.5,
         )
+
+        def normal(target, layer, *args, **kwargs):
+            calls.append("clean" if layer is clean_layer else "fabric")
+
         with mock.patch.object(retouch_pipeline, "prepare_layers", return_value=True), \
+             mock.patch.object(retouch_pipeline, "blend_normal_layer", side_effect=normal), \
              mock.patch.object(retouch_pipeline, "blend_heal", side_effect=lambda *a: calls.append("heal")), \
              mock.patch.object(retouch_pipeline, "blend_mattifier", side_effect=lambda *a: calls.append("matte")), \
              mock.patch.object(retouch_pipeline, "apply_dodge_burn_mask", side_effect=lambda *a: calls.append("dodge")), \
              mock.patch.object(retouch_pipeline, "apply_skin_tone_layer", side_effect=lambda *a: calls.append("tone")):
             self.retoucher.retouch_skin(image, settings, masks, cache=cache)
 
-        self.assertEqual(calls, ["heal", "matte", "dodge", "tone"])
+        self.assertEqual(calls, ["clean", "heal", "fabric", "matte", "dodge", "tone"])
 
     def test_zero_strengths_keep_frame(self) -> None:
         masks = SkinMasks(np.full((32, 32), 255, dtype=np.uint8), None, 90.0)

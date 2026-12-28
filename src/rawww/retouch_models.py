@@ -1,7 +1,7 @@
 ## Copyright (c) 2026 Игорь Заломский <igor@zalomskij.ru>
 ## SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Модельные этапы ретуши кожи Retouch4me и их слоевое смешивание.
+"""Модельные этапы ретуши и их слоевое смешивание.
 
 Порт Android-пайплайна Фотокора (Rust): Heal 120/133, Skin Tone, Mattifier и
 Dodge & Burn работают на CPU через ONNX Runtime, а результат каждого этапа
@@ -36,6 +36,10 @@ from .retouch_core_math import (
 MODEL_FILES = {
     "segmenter": "selfie_multiclass_256x256.onnx",
     "face_parser": "face_parsing_resnet18.onnx",
+    "clean_backdrop": "retouch_clean_backdrop.onnx",
+    "clean_aux": "retouch_clean_backdrop_aux.onnx",
+    "fabric_main": "retouch_fabric.onnx",
+    "fabric_aux": "retouch_fabric_aux.onnx",
     "heal_det": "retouch_heal_det.ort",
     "heal_inpaint": "retouch_heal_inpaint.ort",
     "skin_tone": "retouch_skintone.ort",
@@ -43,6 +47,18 @@ MODEL_FILES = {
     "dodge_burn": "retouch_dodgeburn.ort",
     "gender": "retouch_gender.ort",
 }
+
+# Геометрия тайлов AILayers: модель видит окно 832×832, а перекрытие краёв
+# задаёт запас вокруг рабочего ядра. Fabric и Clean Backdrop используют разные
+# ядра и разные масштабы сетки (у Fabric он зависит от размера кадра).
+TILE_WINDOW = 832
+FABRIC_TILE_CORE = 512
+FABRIC_TILE_MARGIN = 160
+CLEAN_TILE_CORE = 448
+CLEAN_TILE_MARGIN = 192
+AUX_INPUT_SIZE = 256
+CLEAN_SCALE_TILES = {"large": 3, "medium": 2, "small": 1}
+FABRIC_SCALE_MODES = {"closeup": 1, "half_length": 2, "full_length": 3}
 
 # Параметры рабочего кадра моделей совпадают с Android-версией.
 SKIN_MODEL_TARGET_FACE_PX = 400.0
@@ -102,19 +118,518 @@ class DodgeBurnLayer:
 
 
 @dataclass
+class RgbaLayer:
+    """Готовый RGBA-слой обычного смешивания (Fabric и Clean Backdrop).
+
+    `image` — RGB uint8 кадра, `alpha` — маска 0/252/255: 252 на граничном
+    пикселе соответствует альфе 0.99 из оригинального плагина.
+    """
+
+    image: np.ndarray
+    alpha: np.ndarray
+
+
+@dataclass
 class RetouchCache:
     """Кэш слоёв для одного кадра; переживает движение ползунков в превью.
 
-    При смене базиса (включении/выключении Heal) модельные слои сбрасываются:
-    они считаются от полного healed-кадра, а без Heal — от исходника. Сам
-    healed-кадр остаётся в кэше и переиспользуется при возврате Heal.
+    При смене базиса (включении/выключении Clean Backdrop, Heal или Fabric)
+    зависимые модельные слои сбрасываются: они считаются от полного результата
+    предыдущих этапов. Слой Clean Backdrop и healed-кадр остаются в кэше и
+    переиспользуются при возврате этапа. Scale/Automask меняют сам слой, поэтому
+    их изменение тоже сбрасывает зависимые этапы.
     """
 
+    clean: RgbaLayer | None = None
+    clean_key: tuple[str, bool] | None = None
+    clean_mask_key: bool | None = None
+    fabric: RgbaLayer | None = None
+    fabric_key: str | None = None
+    fabric_mask_key: bool | None = None
     heal: HealLayer | None = None
+    base_clean: bool | None = None
     base_heal: bool | None = None
+    base_fabric: bool | None = None
     tone: SkinToneLayer | None = None
     mattifier: MattifierLayer | None = None
     dodge: DodgeBurnLayer | None = None
+
+
+# ------------------------------------------------ Fabric и Clean Backdrop
+
+def clean_tile_scale(scale: str) -> int:
+    """Масштаб тайлов Clean Backdrop: крупные/средние/мелкие загрязнения → 3/2/1."""
+    return CLEAN_SCALE_TILES.get(str(scale), CLEAN_SCALE_TILES["large"])
+
+
+def fabric_auto_mode(prediction: float) -> int:
+    """Определяет режим Fabric Auto по предсказанию aux-модели (как в плагине)."""
+    value = float(prediction)
+    if value > 0.25:
+        return 1
+    if value > 0.14:
+        return 2
+    if value > 0.001:
+        return 3
+    return 1
+
+
+def fabric_tile_scale(
+    width: int,
+    height: int,
+    scale: str,
+    auto_prediction: float | None = None,
+) -> int:
+    """Масштаб тайлов Fabric: явный режим или Auto по размеру лица с кадра."""
+    mode = FABRIC_SCALE_MODES.get(str(scale))
+    if mode is None:
+        mode = fabric_auto_mode(float(auto_prediction) if auto_prediction is not None else 0.0)
+    average = (int(width) + int(height)) // 2
+    return max(1, min(25, average // (500 * mode)))
+
+
+def build_layer_alpha(active: np.ndarray) -> np.ndarray:
+    """Собирает альфу RGBA-слоя: 255 внутри, 252 на границе, 0 снаружи.
+
+    Граничный проход повторяет цикл плагина по плоскому индексу от W+1 до
+    H*W-W-1: из-за этого пиксели у самого края кадра остаются без ореола, а
+    соседство считается в том числе через границу строки. Это не ошибка порта:
+    именно так оригинальный плагин формирует маску 0.99.
+    """
+    height, width = active.shape[:2]
+    flat = np.ascontiguousarray(active, dtype=bool).reshape(-1)
+    alpha = np.where(flat, 255, 0).astype(np.uint8)
+    start = width + 1
+    stop = height * width - width - 1
+    if stop > start:
+        neighbors = np.zeros(flat.size, dtype=bool)
+        neighbors[start:stop] = (
+            flat[start - 1:stop - 1]
+            | flat[start + 1:stop + 1]
+            | flat[start - width:stop - width]
+            | flat[start + width:stop + width]
+        )
+        halo = neighbors & ~flat
+        halo[:start] = False
+        halo[stop:] = False
+        alpha[halo] = 252
+    return alpha.reshape(height, width)
+
+
+def _area_downscale_256(rgb: np.ndarray) -> np.ndarray:
+    """Точное усреднение по целым блокам кадра до 256×256 для aux-моделей.
+
+    Повторяет `0x133510` из плагина: границы блоков — floor(src*i/dst), при
+    выходе за край берётся крайний пиксель, веса внутри блока равные.
+    """
+    source = np.asarray(rgb)
+    height, width = source.shape[:2]
+    dst_w = dst_h = AUX_INPUT_SIZE
+
+    def spans(length: int, target: int) -> tuple[np.ndarray, np.ndarray]:
+        starts = np.array([min((length * i) // target, length - 1) for i in range(target)], dtype=np.int32)
+        ends = np.array([(length * (i + 1)) // target for i in range(target)], dtype=np.int32)
+        for index in range(target):
+            if ends[index] >= length:
+                ends[index] = length
+                starts[index] = min(starts[index], length - 1)
+            if ends[index] == starts[index]:
+                ends[index] = starts[index] + 1
+        return starts, ends
+
+    x0, x1 = spans(width, dst_w)
+    y0, y1 = spans(height, dst_h)
+    dx = (x1 - x0).astype(np.float64)
+    out = np.empty((dst_h, dst_w, 3), dtype=np.float32)
+    for yy in range(dst_h):
+        top = int(y0[yy])
+        bottom = int(y1[yy])
+        rows = source[top:bottom].astype(np.int32)
+        prefix = np.empty((bottom - top, width + 1, 3), dtype=np.int32)
+        prefix[:, 0, :] = 0
+        np.cumsum(rows, axis=1, dtype=np.int32, out=prefix[:, 1:, :])
+        sums = prefix[:, x1, :] - prefix[:, x0, :]
+        total = sums.sum(axis=0, dtype=np.int64)
+        area = dx * (bottom - top)
+        out[yy] = (total / (area[:, None] * 255.0)).astype(np.float32)
+    return out
+
+
+def _bilinear_upscale_mask(aux: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Увеличивает маску субъекта 256×256 до кадра (координата -0.25, усечение)."""
+    mask = np.asarray(aux, dtype=np.float32)
+    sh, sw = mask.shape
+    sx = (np.arange(width, dtype=np.float32) * np.float32(sw / width) - np.float32(0.25)).astype(np.float32)
+    fx0 = np.floor(sx).astype(np.int32)
+    wx = (sx - fx0.astype(np.float32)).astype(np.float32)
+    x0 = np.clip(fx0, 0, sw - 1)
+    x1 = np.clip(fx0 + 1, 0, sw - 1)
+    sy = (np.arange(height, dtype=np.float32) * np.float32(sh / height) - np.float32(0.25)).astype(np.float32)
+    fy0 = np.floor(sy).astype(np.int32)
+    wy = (sy - fy0.astype(np.float32)).astype(np.float32)
+    y0 = np.clip(fy0, 0, sh - 1)
+    y1 = np.clip(fy0 + 1, 0, sh - 1)
+    out = np.empty((height, width), dtype=np.uint8)
+    chunk = max(32, min(512, 2_000_000 // max(1, width)))
+    for top in range(0, height, chunk):
+        bottom = min(top + chunk, height)
+        iy0 = y0[top:bottom]
+        iy1 = y1[top:bottom]
+        wy_values = wy[top:bottom, None]
+        top_row = mask[iy0][:, x0] * (np.float32(1.0) - wx)[None, :] + mask[iy0][:, x1] * wx[None, :]
+        bottom_row = mask[iy1][:, x0] * (np.float32(1.0) - wx)[None, :] + mask[iy1][:, x1] * wx[None, :]
+        values = top_row * (np.float32(1.0) - wy_values) + bottom_row * wy_values
+        np.clip(values, 0.0, 1.0, out=values)
+        values *= np.float32(255.0)
+        out[top:bottom] = np.floor(values).astype(np.uint8)
+    return out
+
+
+def _global_box_grid(
+    rgb: np.ndarray,
+    scale: int,
+    core: int,
+    margin: int,
+    window: int,
+) -> tuple[np.ndarray, int, int]:
+    """Строит компактную сетку блочных средних scale×scale для всех тайлов.
+
+    Ячейка сетки с индексом g — среднее окна `[g*scale, (g+1)*scale)` с
+    репликацией краёв кадра. По краям добавлены отдельные ячейки-повторы:
+    строка/столбец 0 — край кадра до нуля, последняя — край после конца.
+    Сетка считается один раз на кадр, поэтому перекрытия тайлов не заставляют
+    заново усреднять одни и те же строки.
+    """
+    height, width = rgb.shape[:2]
+    n_full_x, rem_x = divmod(width, scale)
+    nx = n_full_x + (1 if rem_x else 0)
+    work_width = nx + 2
+    ny, rem_y = divmod(height, scale)
+    if rem_y:
+        ny += 1
+    grid = np.zeros((ny + 2, work_width, 3), dtype=np.float32)
+    hrow_first: np.ndarray | None = None
+    hrow_last: np.ndarray | None = None
+    last_block = (height - 1) // scale
+    blocks_per_batch = max(1, min(64, 256 // max(1, scale)))
+    denom = np.float32(scale) * np.float32(255.0)
+    block = 0
+    while block < ny:
+        batch_end = min(ny, block + blocks_per_batch)
+        row_start = block * scale
+        row_end = min(height, batch_end * scale)
+        count = row_end - row_start
+        rows = rgb[row_start:row_end]
+        work = np.empty((count, work_width, 3), dtype=np.int32)
+        if n_full_x:
+            work[:, 1:1 + n_full_x, :] = rows[:, :n_full_x * scale].reshape(
+                count, n_full_x, scale, 3
+            ).sum(axis=2, dtype=np.int32)
+        if rem_x:
+            work[:, 1 + n_full_x, :] = (
+                rows[:, n_full_x * scale:, :].sum(axis=1, dtype=np.int32)
+                + np.int32(scale - rem_x) * rows[:, -1, :].astype(np.int32)
+            )
+        work[:, 0, :] = rows[:, 0, :].astype(np.int32) * np.int32(scale)
+        work[:, 1 + nx, :] = rows[:, -1, :].astype(np.int32) * np.int32(scale)
+        hrows = work.astype(np.float32) / denom
+        if row_start == 0:
+            hrow_first = hrows[0].copy()
+        if row_end == height:
+            hrow_last = hrows[-1].copy()
+        full = count // scale
+        if full:
+            grouped = hrows[:full * scale].reshape(full, scale, work_width, 3).sum(axis=1)
+            grid[1 + block:1 + block + full] += grouped
+        used = full * scale
+        if used < count:
+            grid[1 + block + full] += hrows[used:].sum(axis=0)
+        block = batch_end
+    assert hrow_first is not None and hrow_last is not None
+    partial = height - last_block * scale
+    if partial < scale:
+        grid[1 + last_block] += np.float32(scale - partial) * hrow_last
+    grid[1:1 + ny] *= np.float32(1.0 / scale)
+    grid[0] = hrow_first
+    grid[ny + 1] = hrow_last
+    return grid, ny, nx
+
+
+def _tiled_apply(
+    runner: "ModelRunner",
+    key: str,
+    rgb: np.ndarray,
+    scale: int,
+    core: int,
+    margin: int,
+    consume,
+    *,
+    window: int = TILE_WINDOW,
+) -> None:
+    """Пропускает кадр через модель тайлами AILayers и отдаёт готовые ядра.
+
+    Для scale > 1 оригинальное ядро берёт `pred_up + original - small_up`:
+    модель работает на уменьшенном окне, а к результату возвращается разница
+    с уменьшенным оригиналом, чтобы не терять мелкую текстуру. Вызывающий
+    `consume` получает только рабочие ядра без перекрытия, поэтому полный
+    float-результат кадра можно не хранить.
+    """
+    height, width = rgb.shape[:2]
+    grid_core = core * scale
+    cols = (width + grid_core - 1) // grid_core
+    rows = (height + grid_core - 1) // grid_core
+    small_grid: np.ndarray | None = None
+    ny_blocks = 0
+    nx_blocks = 0
+    if scale > 1:
+        small_grid, ny_blocks, nx_blocks = _global_box_grid(rgb, scale, core, margin, window)
+    col_indices: list[np.ndarray] = []
+    if scale > 1:
+        for col_index in range(cols):
+            global_cols = col_index * core - margin + np.arange(window, dtype=np.int64)
+            col_indices.append(
+                np.where(global_cols < 0, 0, np.where(global_cols < nx_blocks, global_cols + 1, nx_blocks + 1))
+            )
+    for row_index in range(rows):
+        if scale > 1:
+            assert small_grid is not None
+            global_rows = row_index * core - margin + np.arange(window, dtype=np.int64)
+            row_indices = np.where(
+                global_rows < 0, 0,
+                np.where(global_rows < ny_blocks, global_rows + 1, ny_blocks + 1),
+            )
+        for col_index in range(cols):
+            wy0 = (row_index * core - margin) * scale
+            wx0 = (col_index * core - margin) * scale
+            if scale == 1:
+                y_idx = np.clip(np.arange(wy0, wy0 + window), 0, height - 1)
+                x_idx = np.clip(np.arange(wx0, wx0 + window), 0, width - 1)
+                small = rgb[y_idx][:, x_idx].astype(np.float32) / np.float32(255.0)
+            else:
+                assert small_grid is not None
+                small = small_grid[row_indices[:, None], col_indices[col_index][None, :]]
+            tensor = np.ascontiguousarray(small.transpose(2, 0, 1)[None], dtype=np.float32)
+            outputs = runner.run_image(key, tensor)
+            pred = np.asarray(outputs[0], dtype=np.float32)
+            while pred.ndim > 3:
+                pred = pred[0]
+            if pred.ndim != 3 or pred.shape[0] != 3:
+                raise RuntimeError(f"Модель {key} вернула неожиданную форму {pred.shape}")
+            pred_hwc = np.ascontiguousarray(pred.transpose(1, 2, 0))
+            gy0 = max(0, row_index * grid_core)
+            gy1 = min(height, (row_index + 1) * grid_core)
+            gx0 = max(0, col_index * grid_core)
+            gx1 = min(width, (col_index + 1) * grid_core)
+            if gy0 >= gy1 or gx0 >= gx1:
+                continue
+            if scale == 1:
+                py0 = gy0 - wy0
+                px0 = gx0 - wx0
+                proc = pred_hwc[py0:py0 + (gy1 - gy0), px0:px0 + (gx1 - gx0)]
+                orig = rgb[gy0:gy1, gx0:gx1].astype(np.float32) / np.float32(255.0)
+                consume(gy0, gy1, gx0, gx1, proc, orig)
+                continue
+            # Ядро тайла начинается с локального (0, 0), а координата
+            # билинейной выборки равна margin + i + r/scale - 0.25. Поэтому
+            # для каждой субпиксельной фазы r это обычный сдвиг на целую
+            # ячейку и постоянный вес: выборки идут подряд, без сеточной
+            # индексации на каждом пикселе.
+            visible_cols = gx1 - gx0
+            visible_rows = gy1 - gy0
+            x_shift = []
+            x_weight = []
+            for phase in range(scale):
+                q = phase / float(scale) - 0.25
+                shift = int(np.floor(q))
+                x_shift.append(margin + shift)
+                x_weight.append(np.float32(q - shift))
+            y_shift = []
+            y_weight = []
+            for phase in range(scale):
+                q = phase / float(scale) - 0.25
+                shift = int(np.floor(q))
+                y_shift.append(margin + shift)
+                y_weight.append(np.float32(q - shift))
+            # Разность моделей линейна по билинейной интерполяции: одна
+            # интерполяция вместо двух (pred_up - small_up).
+            delta = pred_hwc - small
+            horizontal = np.empty((window, visible_cols, 3), dtype=np.float32)
+            for phase in range(scale):
+                if phase >= visible_cols:
+                    break
+                count = (visible_cols - phase + scale - 1) // scale
+                start = x_shift[phase]
+                weight = x_weight[phase]
+                values = (
+                    delta[:, start:start + count] * (np.float32(1.0) - weight)
+                    + delta[:, start + 1:start + 1 + count] * weight
+                )
+                horizontal[:, phase::scale] = values
+            cells_per_chunk = max(1, 64 // scale)
+            for cell_start in range(0, (visible_rows + scale - 1) // scale, cells_per_chunk):
+                cell_end = min((visible_rows + scale - 1) // scale, cell_start + cells_per_chunk)
+                top = cell_start * scale
+                bottom = min(visible_rows, cell_end * scale)
+                rows_count = bottom - top
+                if rows_count <= 0:
+                    break
+                gtop = gy0 + top
+                gbottom = gy0 + bottom
+                orig = rgb[gtop:gbottom, gx0:gx1].astype(np.float32) / np.float32(255.0)
+                proc = np.empty((rows_count, visible_cols, 3), dtype=np.float32)
+                for phase in range(scale):
+                    if phase >= rows_count:
+                        break
+                    count = (rows_count - phase + scale - 1) // scale
+                    start = y_shift[phase] + cell_start
+                    weight = y_weight[phase]
+                    values = (
+                        horizontal[start:start + count] * (np.float32(1.0) - weight)
+                        + horizontal[start + 1:start + 1 + count] * weight
+                    )
+                    proc[phase::scale] = orig[phase::scale] + values
+                consume(gtop, gbottom, gx0, gx1, proc, orig)
+
+
+def clean_backdrop_layer(
+    runner: "ModelRunner",
+    rgb: np.ndarray,
+    scale: str = "large",
+    automask: bool = True,
+) -> RgbaLayer:
+    """Считает слой Clean Backdrop (live-модель + маска субъекта)."""
+    height, width = rgb.shape[:2]
+    tile_scale = clean_tile_scale(scale)
+    subject: np.ndarray | None = None
+    if automask:
+        aux_input = _area_downscale_256(rgb)
+        aux_tensor = np.ascontiguousarray(aux_input.transpose(2, 0, 1)[None], dtype=np.float32)
+        outputs = runner.run_image("clean_aux", aux_tensor)
+        pred = np.asarray(outputs[0], dtype=np.float32)
+        while pred.ndim > 2:
+            pred = pred[0]
+        subject = _bilinear_upscale_mask(pred, width, height)
+    image = np.empty_like(rgb)
+    active = np.zeros((height, width), dtype=np.uint8)
+
+    def consume(y0: int, y1: int, x0: int, x1: int, proc: np.ndarray, orig: np.ndarray) -> None:
+        processed = proc
+        np.clip(processed, 0.0, 1.0, out=processed)
+        if subject is not None:
+            mask = subject[y0:y1, x0:x1].astype(np.float32) / np.float32(255.0)
+            correction = orig - processed
+            correction *= mask[..., None]
+            processed += correction
+        difference = processed - orig
+        np.abs(difference, out=difference)
+        active[y0:y1, x0:x1] = difference.sum(axis=2) > np.float32(0.01)
+        quantized = processed * np.float32(255.0)
+        quantized += np.float32(0.5)
+        np.floor(quantized, out=quantized)
+        np.clip(quantized, 0.0, 255.0, out=quantized)
+        image[y0:y1, x0:x1] = quantized.astype(np.uint8)
+
+    _tiled_apply(runner, "clean_backdrop", rgb, tile_scale, CLEAN_TILE_CORE, CLEAN_TILE_MARGIN, consume)
+    return RgbaLayer(image, build_layer_alpha(active))
+
+
+def fabric_layer(
+    runner: "ModelRunner",
+    rgb: np.ndarray,
+    scale: str = "auto",
+) -> RgbaLayer:
+    """Считает слой Fabric; Auto берёт масштаб из aux-модели."""
+    height, width = rgb.shape[:2]
+    prediction: float | None = None
+    if str(scale) not in FABRIC_SCALE_MODES:
+        aux_input = _area_downscale_256(rgb)
+        aux_tensor = np.ascontiguousarray(aux_input.transpose(2, 0, 1)[None], dtype=np.float32)
+        outputs = runner.run_image("fabric_aux", aux_tensor)
+        prediction = float(np.asarray(outputs[0], dtype=np.float32).reshape(-1)[0])
+    tile_scale = fabric_tile_scale(width, height, scale, prediction)
+    image = np.empty_like(rgb)
+    active = np.zeros((height, width), dtype=np.uint8)
+
+    def consume(y0: int, y1: int, x0: int, x1: int, proc: np.ndarray, orig: np.ndarray) -> None:
+        processed = proc
+        np.clip(processed, 0.0, 1.0, out=processed)
+        difference = processed - orig
+        np.abs(difference, out=difference)
+        active[y0:y1, x0:x1] = difference.sum(axis=2) > np.float32(0.01)
+        quantized = processed * np.float32(255.0)
+        quantized += np.float32(0.5)
+        np.floor(quantized, out=quantized)
+        np.clip(quantized, 0.0, 255.0, out=quantized)
+        image[y0:y1, x0:x1] = quantized.astype(np.uint8)
+
+    _tiled_apply(runner, "fabric_main", rgb, tile_scale, FABRIC_TILE_CORE, FABRIC_TILE_MARGIN, consume)
+    return RgbaLayer(image, build_layer_alpha(active))
+
+
+def blend_normal_layer(
+    target: np.ndarray,
+    layer: RgbaLayer,
+    strength: float | StrengthField,
+    *,
+    exclude_skin: bool = False,
+    skin: np.ndarray | None = None,
+    restrict: np.ndarray | None = None,
+) -> None:
+    """Накладывает RGBA-слой обычным смешиванием с учётом силы, кожи и области.
+
+    `exclude_skin` соответствует MaskNotSkin: пиксели кожи, волос и деталей
+    лица (skin=255) не меняются. `restrict` — мягкая маска разрешённой
+    области: для Fabric это одежда, поэтому фон остаётся нетронутым. Смешивание
+    идёт по альфе слоя (0/252/255) и силе Alpha1, поэтому движение ползунка не
+    требует повторного инференса.
+    """
+    if isinstance(strength, StrengthField):
+        if strength.maximum <= 0.0:
+            return
+    else:
+        strength = float(np.clip(strength, 0.0, 1.0))
+        if strength <= 0.0:
+            return
+    height, width = target.shape[:2]
+    if layer.image.shape != target.shape:
+        raise ValueError("RGB-слой не совпадает с размером кадра")
+    if layer.alpha.shape != (height, width):
+        raise ValueError("маска слоя не совпадает с размером кадра")
+    if exclude_skin and skin is None:
+        exclude_skin = False
+    if exclude_skin and skin.shape != (height, width):
+        raise ValueError("маска кожи не совпадает с размером кадра")
+    if restrict is not None and restrict.shape != (height, width):
+        raise ValueError("маска области не совпадает с размером кадра")
+    chunk = 256
+    for top in range(0, height, chunk):
+        bottom = min(top + chunk, height)
+        weight = layer.alpha[top:bottom].astype(np.float32)
+        weight /= np.float32(255.0)
+        if isinstance(strength, StrengthField):
+            weight = weight * strength.rows(top, bottom)
+        else:
+            weight = weight * np.float32(strength)
+        if exclude_skin:
+            inverse = (np.float32(255.0) - skin[top:bottom].astype(np.float32)) / np.float32(255.0)
+            weight = weight * inverse
+        if restrict is not None:
+            weight = weight * (restrict[top:bottom].astype(np.float32) / np.float32(255.0))
+        active = weight > 0.0
+        if not active.any():
+            continue
+        base = target[top:bottom].astype(np.float32)
+        layer_rgb = layer.image[top:bottom].astype(np.float32)
+        diff = layer_rgb - base
+        diff *= weight[..., None]
+        base += diff
+        np.clip(base, 0.0, 255.0, out=base)
+        quantized = np.floor(base + np.float32(0.5)).astype(np.uint8)
+        window = target[top:bottom]
+        if active.all():
+            window[...] = quantized
+        else:
+            np.copyto(window, quantized, where=active[..., None])
 
 
 def _round_half_up(value: float) -> int:
@@ -353,13 +868,17 @@ def _session_options(ort, threads: int):
 
 
 class ModelRunner:
-    """Ленивые CPU-сессии Retouch4me-моделей для одного процесса-воркера.
+    """Ленивые сессии моделей ретуши для одного процесса-воркера.
 
-    Сессии создаются по требованию и остаются в памяти: на десктопе их веса
-    занимают десятки мегабайт, а перезагрузка .ort на каждый кадр дала бы
-    заметную постоянную задержку. Арена и memory pattern отключены, чтобы
-    память активаций возвращалась системе после каждого этапа.
+    Тяжёлые тайловые модели Fabric и Clean Backdrop на Windows идут через
+    DirectML (`ModelSession`), а остальные этапы и запасной путь работают на
+    CPU. Сессии создаются по требованию и остаются в памяти: перезагрузка
+    модели на каждый кадр дала бы заметную постоянную задержку. Арена и
+    memory pattern у CPU-сессий отключены, чтобы память активаций возвращалась
+    системе после каждого этапа.
     """
+
+    GPU_MODELS = ("clean_backdrop", "clean_aux", "fabric_main", "fabric_aux")
 
     def __init__(self, models_dir: Path, threads: int | None = None) -> None:
         self.models_dir = Path(models_dir)
@@ -371,10 +890,22 @@ class ModelRunner:
         self._inpaint_sessions: list[object] | None = None
         self._inpaint_inputs: list[str] | None = None
 
+    @property
+    def has_gpu(self) -> bool:
+        """Есть ли уже загруженная GPU-сессия тайловых моделей."""
+        return any(bool(getattr(self._sessions.get(key), "gpu", False)) for key in self.GPU_MODELS)
+
     def path(self, key: str) -> Path:
         return self.models_dir / MODEL_FILES[key]
 
-    def missing(self, keys: tuple[str, ...] = ("segmenter", "face_parser", "heal_det", "heal_inpaint", "skin_tone", "mattifier", "dodge_burn", "gender")) -> list[str]:
+    def missing(
+        self,
+        keys: tuple[str, ...] = (
+            "segmenter", "face_parser", "clean_backdrop", "clean_aux",
+            "fabric_main", "fabric_aux", "heal_det", "heal_inpaint",
+            "skin_tone", "mattifier", "dodge_burn", "gender",
+        ),
+    ) -> list[str]:
         return [MODEL_FILES[key] for key in keys if not self.path(key).is_file()]
 
     def _session(self, key: str):
@@ -387,8 +918,32 @@ class ModelRunner:
                     path = self.path(key)
                     if not path.is_file():
                         raise RuntimeError(f"Не найдена ONNX-модель: {path.name}")
-                    options = _session_options(ort, self.threads)
-                    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+                    if key in self.GPU_MODELS:
+                        from .onnx_sessions import ModelSession
+
+                        gpu_options = ort.SessionOptions()
+                        gpu_options.intra_op_num_threads = 1
+                        gpu_options.inter_op_num_threads = 1
+                        gpu_options.enable_cpu_mem_arena = False
+                        gpu_options.enable_mem_pattern = False
+                        gpu_options.graph_optimization_level = (
+                            ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+                        )
+                        gpu_options.log_severity_level = 3
+                        cpu_options = _session_options(ort, self.threads)
+                        session = ModelSession(
+                            path,
+                            gpu_options,
+                            prefer_gpu=True,
+                            cpu_model=path,
+                            cpu_options=cpu_options,
+                            use_cache=False,
+                        )
+                    else:
+                        options = _session_options(ort, self.threads)
+                        session = ort.InferenceSession(
+                            str(path), options, providers=["CPUExecutionProvider"]
+                        )
                     self._sessions[key] = session
                     self._inputs[key] = [item.name for item in session.get_inputs()]
         return session, self._inputs[key]
@@ -656,7 +1211,7 @@ def _heal_inpaint_jobs(rgb: np.ndarray, comps_full: list[list[tuple[int, int]]],
 
 
 def heal_layer(runner: ModelRunner, rgb: np.ndarray, skin: np.ndarray, faces) -> HealLayer:
-    """Порт Retouch4me Heal: детектор 120 и inpaint 133 по маске дефектов."""
+    """Порт Heal: детектор 120 и inpaint 133 по маске дефектов."""
     height, width = rgb.shape[:2]
     if width < 16 or height < 16:
         return HealLayer(rgb, np.zeros((height, width), dtype=np.uint8))
@@ -754,53 +1309,182 @@ def prepare_layers(
     cache: RetouchCache,
     stale=None,
 ) -> bool:
-    """Досчитывает недостающие слои в кэш; False — запрос устарел."""
-    # Этап включается, если сила больше нуля хотя бы у одной группы лиц:
-    # при раздельной ретуши «Все лица» могут стоять на нуле, а мужчины или
-    # женщины — быть активны.
+    """Досчитывает недостающие слои в кэш; False — запрос устарел.
+
+    Порядок этапов как в Arams: Clean Backdrop → Heal → Fabric → Mattifier →
+    Dodge & Burn → Skin Tone. Каждый следующий слой считается от полного
+    результата предыдущих активных этапов; при смене Scale/Automask или
+    включении/выключении этапа зависимые слои сбрасываются и досчитываются.
+    """
+    def flag(name: str, default):
+        return getattr(settings, name, default)
+
+    clean_active = stage_active(settings, "clean_strength")
+    fabric_active = stage_active(settings, "fabric_strength")
     heal_active = stage_active(settings, "heal_strength")
-    if cache.base_heal != heal_active:
-        cache.base_heal = heal_active
-        cache.tone = None
+    clean_key = (str(flag("clean_scale", "large")), bool(flag("clean_automask", True)))
+    fabric_key = str(flag("fabric_scale", "auto"))
+    clean_mask_key = bool(flag("clean_mask_not_skin", False))
+    fabric_mask_key = bool(flag("fabric_mask_not_skin", False))
+    if cache.clean_key != clean_key:
+        cache.clean_key = clean_key
+        cache.clean = None
+        if clean_active:
+            cache.heal = None
+            cache.fabric = None
+            cache.mattifier = None
+            cache.dodge = None
+            cache.tone = None
+    if cache.clean_mask_key != clean_mask_key:
+        cache.clean_mask_key = clean_mask_key
+        if clean_active:
+            # Сам слой Clean не меняется, но базис для Heal/Fabric/кожи — да.
+            cache.heal = None
+            cache.fabric = None
+            cache.mattifier = None
+            cache.dodge = None
+            cache.tone = None
+    if cache.fabric_key != fabric_key:
+        cache.fabric_key = fabric_key
+        cache.fabric = None
+        if fabric_active:
+            cache.mattifier = None
+            cache.dodge = None
+            cache.tone = None
+    if cache.fabric_mask_key != fabric_mask_key:
+        cache.fabric_mask_key = fabric_mask_key
+        if fabric_active:
+            # Слой Fabric не меняется, меняется базис слоёв кожи после него.
+            cache.mattifier = None
+            cache.dodge = None
+            cache.tone = None
+    if cache.base_clean != clean_active:
+        cache.base_clean = clean_active
+        cache.heal = None
+        cache.fabric = None
         cache.mattifier = None
         cache.dodge = None
+        cache.tone = None
+    if cache.base_heal != heal_active:
+        cache.base_heal = heal_active
+        cache.fabric = None
+        cache.mattifier = None
+        cache.dodge = None
+        cache.tone = None
+    if cache.base_fabric != fabric_active:
+        cache.base_fabric = fabric_active
+        cache.mattifier = None
+        cache.dodge = None
+        cache.tone = None
     if stale is not None and stale():
         return False
-    if heal_active and cache.heal is None:
-        cache.heal = heal_layer(runner, rgb, masks.skin, masks.faces)
+    skin = masks.skin if masks is not None else None
+    protected = masks.protected if masks is not None and masks.protected is not None else skin
+    clothes = masks.clothes if masks is not None else None
+    clean_exclude = clean_mask_key
+    fabric_exclude = fabric_mask_key
+    if clean_active and cache.clean is None:
+        cache.clean = clean_backdrop_layer(runner, rgb, clean_key[0], clean_key[1])
         if stale is not None and stale():
             return False
-    base = cache.heal.image if heal_active and cache.heal is not None else rgb
-    # Как в Arams: Heal → Mattifier → Dodge Burn → Skin Tone. Считаем слои
-    # независимо от healed-кадра, поэтому порядок вычисления не важен.
+    if heal_active and cache.heal is None:
+        if masks is None:
+            raise ValueError("для этапа Heal нужны маски кадра")
+        if clean_active and cache.clean is not None:
+            cleaned = rgb.copy()
+            blend_normal_layer(
+                cleaned, cache.clean, 1.0,
+                exclude_skin=clean_exclude, skin=protected,
+            )
+            heal_source = cleaned
+        else:
+            heal_source = rgb
+        cache.heal = heal_layer(runner, heal_source, masks.skin, masks.faces)
+        if stale is not None and stale():
+            return False
+    base_cache: dict[str, np.ndarray | bool] = {"ready": False, "image": rgb}
+
+    def base_after_heal() -> np.ndarray:
+        if base_cache["ready"]:
+            return base_cache["image"]  # type: ignore[return-value]
+        if heal_active and cache.heal is not None:
+            image = cache.heal.image
+        elif clean_active and cache.clean is not None:
+            image = rgb.copy()
+            blend_normal_layer(
+                image, cache.clean, 1.0,
+                exclude_skin=clean_exclude, skin=protected,
+            )
+        else:
+            image = rgb
+        base_cache["ready"] = True
+        base_cache["image"] = image
+        return image
+
+    if fabric_active and cache.fabric is None:
+        cache.fabric = fabric_layer(runner, base_after_heal(), fabric_key)
+        if stale is not None and stale():
+            return False
+    skin_base_cache: dict[str, np.ndarray | bool] = {"ready": False, "image": rgb}
+
+    def base_after_fabric() -> np.ndarray:
+        if skin_base_cache["ready"]:
+            return skin_base_cache["image"]  # type: ignore[return-value]
+        source = base_after_heal()
+        if fabric_active and cache.fabric is not None:
+            image = source.copy()
+            blend_normal_layer(
+                image, cache.fabric, 1.0,
+                exclude_skin=fabric_exclude, skin=protected,
+                restrict=clothes,
+            )
+        else:
+            image = source
+        skin_base_cache["ready"] = True
+        skin_base_cache["image"] = image
+        return image
+
+    # Слои кожи не зависят друг от друга по вычислению, но все видят один и тот
+    # же базис после Clean/Heal/Fabric.
+    faces = masks.faces if masks is not None else ()
     if stage_active(settings, "dodge_burn") and cache.dodge is None:
-        cache.dodge = dodge_burn_layer(runner, base, masks.faces)
+        cache.dodge = dodge_burn_layer(runner, base_after_fabric(), faces)
         if stale is not None and stale():
             return False
     if stage_active(settings, "matte_strength") and cache.mattifier is None:
-        cache.mattifier = mattifier_layer(runner, base, masks.faces)
+        cache.mattifier = mattifier_layer(runner, base_after_fabric(), faces)
         if stale is not None and stale():
             return False
     if stage_active(settings, "tone_strength") and cache.tone is None:
-        cache.tone = skin_tone_layer(runner, base, masks.faces)
+        cache.tone = skin_tone_layer(runner, base_after_fabric(), faces)
         if stale is not None and stale():
             return False
     return True
 
 
 __all__ = [
+    "CLEAN_SCALE_TILES",
+    "FABRIC_SCALE_MODES",
     "DodgeBurnLayer",
     "HealLayer",
     "MattifierLayer",
     "ModelRunner",
     "RetouchCache",
+    "RgbaLayer",
     "SkinToneLayer",
     "apply_dodge_burn_mask",
     "apply_skin_tone_layer",
     "blend_heal",
     "blend_mattifier",
+    "blend_normal_layer",
+    "build_layer_alpha",
     "classify_gender",
+    "clean_backdrop_layer",
+    "clean_tile_scale",
     "dodge_burn_layer",
+    "fabric_auto_mode",
+    "fabric_layer",
+    "fabric_tile_scale",
     "gender_input",
     "heal_layer",
     "mattifier_layer",

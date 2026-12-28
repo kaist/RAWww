@@ -31,20 +31,39 @@ class ModelSession:
     GPU все следующие вызовы идут на CPU без перезапуска фонового процесса.
     """
 
-    def __init__(self, model: Path, options, *, prefer_gpu: bool = True, cpu_model: Path | None = None) -> None:
+    def __init__(
+        self,
+        model: Path,
+        options,
+        *,
+        prefer_gpu: bool = True,
+        cpu_model: Path | None = None,
+        cpu_options=None,
+        use_cache: bool = True,
+    ) -> None:
         import onnxruntime as ort
 
         self._model = model
         self._options = options
         self._cpu_model = cpu_model or model
+        self._cpu_options = cpu_options or options
+        self._use_cache = use_cache
         self._lock = threading.Lock()
         self.gpu = False
+
+        def build(path: Path, session_options, provider: str):
+            if use_cache:
+                return create_session(path, session_options, provider)
+            providers = [provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else [provider]
+            return ort.InferenceSession(str(path), sess_options=session_options, providers=providers)
+
+        self._build = build
         if prefer_gpu and directml_available():
             # DirectML требует последовательный Run и отключённый memory pattern.
             options.enable_mem_pattern = False
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             try:
-                session = create_session(model, options, "DmlExecutionProvider")
+                session = build(model, options, "DmlExecutionProvider")
                 if "DmlExecutionProvider" in session.get_providers():
                     session.disable_fallback()
                     self._session = session
@@ -53,7 +72,7 @@ class ModelSession:
             except Exception:
                 # CPU использует исходную модель даже при ошибке её GPU-копии.
                 pass
-        self._session = create_session(self._cpu_model, options, "CPUExecutionProvider")
+        self._session = build(self._cpu_model, self._cpu_options, "CPUExecutionProvider")
 
     def get_inputs(self):
         """Возвращает входы активной модели для существующих пайплайнов."""
@@ -77,7 +96,10 @@ class ModelSession:
                     try:
                         return self._session.run(outputs, feeds)
                     except Exception:
-                        self._session = create_session(self._cpu_model, self._options, "CPUExecutionProvider")
+                        self._session = self._build(
+                            self._cpu_model, self._cpu_options, "CPUExecutionProvider"
+                        )
                         self.gpu = False
-                        invalidate_cache(model=self._model, provider="DmlExecutionProvider")
+                        if self._use_cache:
+                            invalidate_cache(model=self._model, provider="DmlExecutionProvider")
         return self._session.run(outputs, feeds)

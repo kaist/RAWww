@@ -267,6 +267,72 @@ class GenderSplitDialogTests(unittest.TestCase):
                 reopened.close()
 
 
+class CleanFabricDialogTests(unittest.TestCase):
+    """Параметры Clean Backdrop и Fabric: значения по умолчанию и сохранение."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_options_defaults_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.jpg"
+            photo.write_bytes(b"placeholder")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            dialog = BatchRetouchDialog([photo], photo, settings)
+            try:
+                dialog.show()
+                self.app.processEvents()
+                # Выбор размера загрязнений обязан быть видимым на панели.
+                self.assertTrue(dialog.clean_scale.isVisible())
+                self.assertGreater(dialog.clean_scale.width(), 80)
+                options = dialog._options()
+                self.assertEqual(options["clean_strength"], 0.0)
+                self.assertEqual(options["clean_scale"], "large")
+                self.assertTrue(options["clean_automask"])
+                self.assertTrue(options["clean_mask_not_skin"])
+                self.assertEqual(options["fabric_strength"], 0.0)
+                self.assertEqual(options["fabric_scale"], "auto")
+                self.assertTrue(options["fabric_mask_not_skin"])
+                # Автомаска, MaskNotSkin и выбор масштаба Fabric убраны из UI.
+                for attribute in (
+                    "clean_automask", "clean_mask_not_skin",
+                    "fabric_scale", "fabric_mask_not_skin",
+                ):
+                    self.assertFalse(hasattr(dialog, attribute), attribute)
+
+                dialog.clean_strength.setValue(60)
+                dialog.clean_scale.setCurrentIndex(dialog.clean_scale.findData("small"))
+                dialog.fabric_strength.setValue(35)
+                options = dialog._options()
+                self.assertAlmostEqual(options["clean_strength"], .6)
+                self.assertEqual(options["clean_scale"], "small")
+                self.assertTrue(options["clean_automask"])
+                self.assertTrue(options["clean_mask_not_skin"])
+                self.assertAlmostEqual(options["fabric_strength"], .35)
+                self.assertEqual(options["fabric_scale"], "auto")
+                self.assertTrue(options["fabric_mask_not_skin"])
+            finally:
+                dialog._preview_timer.stop()
+                dialog._closed = True
+                dialog.close()
+
+            reopened = BatchRetouchDialog([photo], photo, settings)
+            try:
+                options = reopened._options()
+                self.assertAlmostEqual(options["clean_strength"], .6)
+                self.assertEqual(options["clean_scale"], "small")
+                self.assertTrue(options["clean_automask"])
+                self.assertTrue(options["clean_mask_not_skin"])
+                self.assertAlmostEqual(options["fabric_strength"], .35)
+                self.assertEqual(options["fabric_scale"], "auto")
+                self.assertTrue(options["fabric_mask_not_skin"])
+            finally:
+                reopened._preview_timer.stop()
+                reopened._closed = True
+                reopened.close()
+
+
 class BatchWorkerReuseTests(unittest.TestCase):
     """Пакет переиспользует живой процесс предпросмотра вместо перезапуска."""
 
@@ -649,10 +715,15 @@ class BatchPipelineTests(unittest.TestCase):
         ):
             retouch_worker._batch(
                 object(), [],
-                RetouchSettings(tone_strength=0, matte_strength=0, dodge_burn=0, heal_strength=0),
+                RetouchSettings(
+                    tone_strength=0, matte_strength=0, dodge_burn=0, heal_strength=0,
+                    clean_strength=0, fabric_strength=0,
+                ),
             )
             retouch_worker._batch(object(), [], RetouchSettings(heal_strength=.5))
-        self.assertEqual(asked, [False, True])
+            retouch_worker._batch(object(), [], RetouchSettings(clean_strength=.5))
+            retouch_worker._batch(object(), [], RetouchSettings(fabric_strength=.5))
+        self.assertEqual(asked, [False, True, True, True])
 
     def test_batch_treats_gender_only_override_as_neural(self) -> None:
         """Нулевые «Все лица» с ненулевым полом — модели этапов нужны."""
