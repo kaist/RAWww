@@ -29,12 +29,6 @@ jobs:
             os: macos-26
             macos_arch: arm64
             macos_min: "14.0"
-          - name: macOS Intel DMG
-            os: macos-15-intel
-            macos_arch: intel
-            # На актуальном Intel-раннере NumPy выбирает оптимизированный wheel
-            # с minos 14, поэтому не обещаем несовместимую сборку для macOS 13.
-            macos_min: "14.0"
           - name: Linux AppImage
             os: ubuntu-22.04
 
@@ -297,5 +291,4 @@ jobs:
             release-assets/ctrlka-windows/ctrlka-windows-portable.zip \
             release-assets/ctrlka-windows/installer/ctrlka-windows-setup.exe \
             release-assets/ctrlka-macos-arm64/ctrlka-macos-arm64.dmg \
-            release-assets/ctrlka-macos-intel/ctrlka-macos-intel.dmg \
             release-assets/ctrlka-linux/ctrlka-linux.AppImage
