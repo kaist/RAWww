@@ -23,10 +23,10 @@ jobs:
           - name: Windows packages
             os: windows-latest
           - name: macOS Apple Silicon DMG
-            # macos-14 (arm64) выведен из поддерживаемых GitHub-hosted
-            # раннеров; актуальный arm64-образ — macos-15, цель сборки
-            # остаётся macOS 14.0 для совместимости.
-            os: macos-15
+            # macos-26 (arm64): macos-15 arm64 стабильно не выдаётся из-за
+            # нехватки бесплатных раннеров (job висит 15 мин и отменяется).
+            # Цель сборки остаётся macOS 14.0 для совместимости.
+            os: macos-26
             macos_arch: arm64
             macos_min: "14.0"
           - name: macOS Intel DMG
