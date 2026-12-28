@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
+from .film_effects import LightMapCache, apply_grain, apply_light_effects
 from .retouch_core_math import (
     StrengthField,
     blend_heal,
@@ -51,6 +52,14 @@ class RetouchSettings:
     saturation: float = 0.0
     lut_path: str = ""
     lut_strength: float = 1.0
+    # Световые эффекты (0..1): свечение, ореол и блики до таблицы, зерно после.
+    glow: float = 0.0
+    halation: float = 0.0
+    flares: float = 0.0
+    grain_amount: float = 0.0
+    grain_size: float = 0.25
+    grain_roughness: float = 0.5
+    grain_film: bool = False
     # Раздельная ретушь по полу: поля силы выше — вкладка «Все лица».
     # В overrides попадают только переопределённые этапы мужчин или женщин;
     # отсутствующий этап наследует «Все лица».
@@ -82,6 +91,20 @@ class SkinMasks:
     # Пол и маски пола считаются лениво, только когда включено разделение:
     # при выключенном чекбоксе модель пола не запускается вообще.
     gender_ready: bool = False
+
+
+@dataclass(frozen=True)
+class FinishContext:
+    """Положение обрабатываемого фрагмента внутри полного кадра.
+
+    Нужен только для 100 %-кропа в предпросмотре: карты света и зерно
+    обязаны считаться от целого кадра, иначе эффекты «дышат» при прокрутке.
+    `whole` — уменьшенный целый кадр (RGB uint8) для построения карт света.
+    """
+
+    origin: tuple[int, int] = (0, 0)
+    full_size: tuple[int, int] | None = None
+    whole: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -620,12 +643,80 @@ class SkinRetoucher:
             self._lut_cache = (key, lut)
             return lut
 
-    def finish(self, rgb: np.ndarray, settings: RetouchSettings) -> np.ndarray:
-        """Доводит кадр после ретуши кожи: тон и цвет, затем таблица LUT."""
+    def finish(
+        self,
+        rgb: np.ndarray,
+        settings: RetouchSettings,
+        *,
+        context: FinishContext | None = None,
+        light_cache: LightMapCache | None = None,
+    ) -> np.ndarray:
+        """Доводит кадр после ретуши кожи.
+
+        Порядок как в Fotokor: тон и цвет → свечение/ореол/блики → таблица
+        LUT → зерно. В предпросмотре 100 %-кропа ``context`` передаёт
+        координаты фрагмента в полном кадре и уменьшенный целый кадр для карт
+        света, а ``light_cache`` переиспользует их при прокрутке.
+        """
         result = adjust_colour(rgb, settings.brightness, settings.contrast, settings.saturation)
+        origin = context.origin if context is not None else (0, 0)
+        full_size = context.full_size if context is not None else None
+        whole = context.whole if context is not None else None
+        glow = float(np.clip(getattr(settings, "glow", 0.0), 0.0, 1.0))
+        halation = float(np.clip(getattr(settings, "halation", 0.0), 0.0, 1.0))
+        flares = float(np.clip(getattr(settings, "flares", 0.0), 0.0, 1.0))
         lut = self.lut(settings.lut_path)
-        if lut is not None:
-            result = apply_lut(result, lut, settings.lut_strength)
+        lut_strength = float(np.clip(getattr(settings, "lut_strength", 1.0), 0.0, 1.0))
+        grain_amount = float(np.clip(getattr(settings, "grain_amount", 0.0), 0.0, 1.0))
+        grain_size = float(np.clip(getattr(settings, "grain_size", 0.25), 0.0, 1.0))
+        grain_roughness = float(np.clip(getattr(settings, "grain_roughness", 0.5), 0.0, 1.0))
+        grain_film = bool(getattr(settings, "grain_film", False))
+        has_light = glow > 0.0 or halation > 0.0 or flares > 0.0
+        has_lut = lut is not None and lut_strength > 0.0
+        has_grain = grain_amount > 0.0
+        if has_light or has_lut or has_grain:
+            from . import gpu_effects
+
+            finished = gpu_effects.try_finish(
+                result,
+                light_source=whole,
+                origin=origin,
+                full_size=full_size,
+                glow=glow,
+                halation=halation,
+                flares=flares,
+                lut=lut if has_lut else None,
+                lut_strength=lut_strength,
+                grain_amount=grain_amount,
+                grain_size=grain_size,
+                grain_roughness=grain_roughness,
+                grain_film=grain_film,
+            )
+            if finished is not None:
+                return finished
+        if has_light:
+            result = apply_light_effects(
+                result,
+                glow=glow,
+                halation=halation,
+                flares=flares,
+                light_source=whole,
+                origin=origin,
+                full_size=full_size,
+                cache=light_cache,
+            )
+        if has_lut:
+            result = apply_lut(result, lut, lut_strength)
+        if has_grain:
+            result = apply_grain(
+                result,
+                amount=grain_amount,
+                size=grain_size,
+                roughness=grain_roughness,
+                film=grain_film,
+                origin=origin,
+                full_size=full_size,
+            )
         return result
 
     def process(self, rgb: np.ndarray, settings: RetouchSettings, masks: SkinMasks | None = None) -> np.ndarray:

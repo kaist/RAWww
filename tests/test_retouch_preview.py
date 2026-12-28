@@ -157,8 +157,8 @@ class _StubRetoucher:
             return None
         return rgb
 
-    def finish(self, rgb: np.ndarray, settings: RetouchSettings) -> np.ndarray:
-        # Цвет и таблица обязаны ложиться после ретуши кожи, а не до неё.
+    def finish(self, rgb: np.ndarray, settings: RetouchSettings, **_kwargs) -> np.ndarray:
+        # Цвет, эффекты и зерно обязаны ложиться после ретуши кожи, а не до неё.
         self.finish_calls += 1
         return rgb
 

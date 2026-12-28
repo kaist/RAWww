@@ -15,11 +15,13 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QProcess, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QButtonGroup, QDialog, QFileDialog, QFrame, QGraphicsPixmapItem, QGraphicsScene,
-    QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSlider, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QFrame, QGraphicsPixmapItem,
+    QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QScrollArea, QSizePolicy, QSlider, QStackedWidget, QToolButton, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from . import lut_library
 from .batch_jobs import CallbackJobControl, UtilityJob, utility_progress_hub
 from .i18n import gettext as _
 from .theme import _fomantic_icon
@@ -28,10 +30,13 @@ from .widgets import (
     format_remaining_time,
 )
 
-_FIELD_HEIGHT = 40
+_FIELD_HEIGHT = 30
 # Задержка дребезга предпросмотра: ползунок успевает доехать, а воркер не
 # считает кадры, которые всё равно устареют.
 _PREVIEW_DELAY = 350
+# Роли элементов дерева LUT: ключ выбора для настроек и тип строки.
+_LUT_ROLE_KEY = int(Qt.ItemDataRole.UserRole)
+_LUT_ROLE_KIND = _LUT_ROLE_KEY + 1
 
 
 def _native_failure_detail(process: QProcess) -> str:
@@ -405,10 +410,6 @@ class BatchRetouchDialog(QDialog):
         title = QLabel(_("Пакетная ретушь"))
         title.setObjectName("batchRenameTitle")
         layout.addWidget(title)
-        hint = QLabel(_("Модели работают в отдельном процессе и выгружаются вместе с окном."))
-        hint.setObjectName("batchRenameHint")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
 
         # Блоки настроек живут в прокрутке: их становится больше, а папка
         # результата и кнопка запуска обязаны оставаться видны на любом экране.
@@ -426,7 +427,7 @@ class BatchRetouchDialog(QDialog):
         layout.addWidget(scroll, 1)
 
         # Панель разбита на блоки в том же порядке, в каком идут этапы
-        # обработки: сначала кожа, потом цвет всего кадра, последней — таблица.
+        # обработки: кожа → цвет → световые эффекты → таблица LUT → зерно.
         skin = self._group(inner, _("РЕТУШЬ КОЖИ"))
         self.split_gender = SettingsCheckBox(_("Разделять по полу"))
         self.split_gender.setObjectName("batchResizeOption")
@@ -456,39 +457,37 @@ class BatchRetouchDialog(QDialog):
         self.contrast = self._slider(colour, _("Контраст"), "retouch/contrast", 0, minimum=-100)
         self.saturation = self._slider(colour, _("Насыщенность"), "retouch/saturation", 0, minimum=-100)
 
+        light = self._group(inner, _("ЭФФЕКТЫ"))
+        self.glow = self._slider(light, _("Свечение"), "retouch/glow", 0)
+        self.halation = self._slider(light, _("Ореол"), "retouch/halation", 0)
+        self.flares = self._slider(light, _("Блики"), "retouch/flares", 0)
+
         table = self._group(inner, "LUT")
-        self.lut_enabled = SettingsCheckBox(_("Включить"))
-        self.lut_enabled.setObjectName("batchResizeOption")
-        self.lut_enabled.setChecked(self._settings.value("retouch/lut_enabled", False, bool))
-        table.addWidget(self.lut_enabled)
-        lut_row = QHBoxLayout()
-        lut_row.setSpacing(8)
-        self.lut_path = QLineEdit(self._settings.value("retouch/lut_path", "", str))
-        self.lut_path.setObjectName("batchRetouchOutput")
-        self.lut_path.setReadOnly(True)
-        self.lut_path.setPlaceholderText(_("Файл не выбран"))
-        self.lut_path.setFixedHeight(_FIELD_HEIGHT)
-        self.lut_path.setCursorPosition(0)
-        lut_row.addWidget(self.lut_path, 1)
-        choose_lut = QToolButton()
-        choose_lut.setObjectName("batchRetouchBrowse")
-        choose_lut.setFixedSize(_FIELD_HEIGHT + 10, _FIELD_HEIGHT)
-        choose_lut.setIcon(_fomantic_icon("folder", 18))
-        choose_lut.setToolTip(_("Выбрать таблицу .cube"))
-        choose_lut.clicked.connect(self._choose_lut)
-        lut_row.addWidget(choose_lut)
-        table.addLayout(lut_row)
+        self._build_lut_selector(table)
         self.lut_strength = self._slider(table, _("Сила"), "retouch/lut_strength", 100)
-        for widget in (self.lut_path, choose_lut, self.lut_strength):
-            widget.setEnabled(self.lut_enabled.isChecked())
-            self.lut_enabled.toggled.connect(widget.setEnabled)
-        self.lut_enabled.toggled.connect(lambda checked: self._settings.setValue("retouch/lut_enabled", checked))
-        self.lut_enabled.toggled.connect(self._queue_exact_preview)
+        self.lut_strength.setEnabled(self._lut_choice() != "")
+
+        grain = self._group(inner, _("ЗЕРНО"))
+        self.grain_amount = self._slider(grain, _("Количество"), "retouch/grain_amount", 0)
+        self.grain_size = self._slider(grain, _("Размер"), "retouch/grain_size", 25)
+        self.grain_roughness = self._slider(grain, _("Шероховатость"), "retouch/grain_roughness", 50)
+        self.grain_film = SettingsCheckBox(_("Плёнка"))
+        self.grain_film.setObjectName("batchResizeOption")
+        self.grain_film.setChecked(self._settings.value("retouch/grain_film", False, bool))
+        self.grain_film.toggled.connect(lambda checked: self._settings.setValue("retouch/grain_film", checked))
+        self.grain_film.toggled.connect(self._queue_exact_preview)
+        grain.addWidget(self.grain_film)
         inner.addStretch(1)
 
         destination = QLabel(_("СОХРАНИТЬ В ПАПКУ"))
         destination.setObjectName("batchRetouchSectionLabel")
         layout.addWidget(destination)
+        # Нижний блок (папка, статус, прогресс, кнопки) собирается в отдельный
+        # компактный столбец: поле папки и кнопки стоят почти вплотную, без
+        # пустого места под скрытым статусом.
+        footer = QVBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(5)
         output_row = QHBoxLayout()
         output_row.setSpacing(8)
         self.output = QLineEdit(str(self._paths[0].parent / "retouched"))
@@ -501,29 +500,37 @@ class BatchRetouchDialog(QDialog):
         output_row.addWidget(self.output, 1)
         browse = QToolButton()
         browse.setObjectName("batchRetouchBrowse")
-        browse.setFixedSize(_FIELD_HEIGHT + 10, _FIELD_HEIGHT)
-        browse.setIcon(_fomantic_icon("folder", 18))
+        browse.setFixedSize(_FIELD_HEIGHT + 8, _FIELD_HEIGHT)
+        browse.setIcon(_fomantic_icon("folder", 16))
         browse.setToolTip(_("Выбрать папку"))
         browse.clicked.connect(self._choose_output)
         output_row.addWidget(browse)
-        layout.addLayout(output_row)
+        footer.addLayout(output_row)
 
         self.status = QLabel()
         self.status.setObjectName("batchResizeStatus")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.status.hide()
+        footer.addWidget(self.status)
         self.progress = BatchProgressBar()
         self.progress.pauseToggled.connect(self._set_batch_paused)
         self.progress.stopRequested.connect(self._ask_stop_batch)
-        layout.addWidget(self.progress)
+        footer.addWidget(self.progress)
         self.batch = ScopeButtons(_("Обработать"), len(self._paths), len(self._selected), "batchResize", icon="magic", vertical=True)
         self.batch.startRequested.connect(self._start_batch)
-        layout.addWidget(self.batch)
+        footer.addWidget(self.batch)
         close = QPushButton(_("Закрыть").upper())
         close.setObjectName("batchResizeSecondaryButton")
         close.clicked.connect(self.reject)
-        layout.addWidget(close)
+        footer.addWidget(close)
+        layout.addLayout(footer)
         return panel
+
+    def _set_status(self, text: str, *, tooltip: str | None = None) -> None:
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
+        if tooltip is not None:
+            self.status.setToolTip(tooltip)
 
     def _build_preview(self) -> QWidget:
         area = QWidget()
@@ -697,7 +704,14 @@ class BatchRetouchDialog(QDialog):
             "brightness": self.brightness.value() / 100,
             "contrast": self.contrast.value() / 100,
             "saturation": self.saturation.value() / 100,
-            "lut_path": self.lut_path.text() if self.lut_enabled.isChecked() else "",
+            "glow": self.glow.value() / 100,
+            "halation": self.halation.value() / 100,
+            "flares": self.flares.value() / 100,
+            "grain_amount": self.grain_amount.value() / 100,
+            "grain_size": self.grain_size.value() / 100,
+            "grain_roughness": self.grain_roughness.value() / 100,
+            "grain_film": self.grain_film.isChecked(),
+            "lut_path": self._lut_path(),
             "lut_strength": self.lut_strength.value() / 100,
         }
         split_gender = self.split_gender.isChecked()
@@ -737,19 +751,173 @@ class BatchRetouchDialog(QDialog):
         self.previous.setEnabled(self._index > 0)
         self.next.setEnabled(self._index < len(self._paths) - 1)
 
-    def _choose_lut(self) -> None:
+    @staticmethod
+    def _lut_folder_item(title: str) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([title])
+        item.setIcon(0, _fomantic_icon("folder", 14))
+        item.setData(0, _LUT_ROLE_KIND, "folder")
+        # Папка только раскрывается/сворачивается: выбор таблицы она не меняет.
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        font = item.font(0)
+        font.setBold(True)
+        item.setFont(0, font)
+        return item
+
+    def _build_lut_selector(self, layout: QVBoxLayout) -> None:
+        """Дерево LUT как в Fotokor: папки встроенных и пользовательских таблиц."""
+        self.lut_tree = QTreeWidget()
+        self.lut_tree.setObjectName("batchRetouchLutTree")
+        self.lut_tree.setColumnCount(1)
+        self.lut_tree.setHeaderHidden(True)
+        self.lut_tree.setRootIsDecorated(True)
+        self.lut_tree.setIndentation(14)
+        self.lut_tree.setUniformRowHeights(True)
+        self.lut_tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.lut_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lut_tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.lut_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.lut_tree.setFixedHeight(210)
+        # Дерево не должно распирать панель по ширине длинными названиями плёнок.
+        self.lut_tree.setMinimumWidth(0)
+        self.lut_tree.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._lut_syncing = False
+        self._lut_items: dict[str, QTreeWidgetItem] = {}
+
+        none_item = QTreeWidgetItem([_("Без LUT")])
+        none_item.setIcon(0, _fomantic_icon("ban", 14))
+        none_item.setData(0, _LUT_ROLE_KEY, "")
+        none_item.setData(0, _LUT_ROLE_KIND, "lut")
+        self.lut_tree.addTopLevelItem(none_item)
+        self._lut_items[""] = none_item
+
+        builtin_root = self._lut_folder_item(_("Встроенные луты"))
+        self.lut_tree.addTopLevelItem(builtin_root)
+        entries = lut_library.builtin_luts()
+        for category in lut_library.CATEGORY_ORDER:
+            folder = self._lut_folder_item(lut_library.category_label(category))
+            builtin_root.addChild(folder)
+            for cat, name, _path in entries:
+                if cat != category:
+                    continue
+                key = lut_library.builtin_choice(category, name)
+                leaf = QTreeWidgetItem([name])
+                leaf.setIcon(0, _fomantic_icon("images", 14))
+                leaf.setToolTip(0, name)
+                leaf.setData(0, _LUT_ROLE_KEY, key)
+                leaf.setData(0, _LUT_ROLE_KIND, "lut")
+                folder.addChild(leaf)
+                self._lut_items[key] = leaf
+
+        choice = self._settings.value("retouch/lut_choice", "", str)
+        if not self._settings.contains("retouch/lut_choice"):
+            # Старые настройки хранили только флажок и путь к своему файлу.
+            legacy = self._settings.value("retouch/lut_path", "", str)
+            if legacy and self._settings.value("retouch/lut_enabled", False, bool):
+                choice = lut_library.custom_choice(legacy)
+            else:
+                choice = ""
+        self._custom_lut_path = ""
+        if choice.startswith("custom:"):
+            self._custom_lut_path = choice[len("custom:"):]
+
+        self._custom_folder = self._lut_folder_item(_("Пользовательские луты"))
+        self.lut_tree.addTopLevelItem(self._custom_folder)
+        browse = QTreeWidgetItem([_("Выбрать файл .cube…")])
+        browse.setIcon(0, _fomantic_icon("file", 14))
+        browse.setData(0, _LUT_ROLE_KEY, "browse")
+        browse.setData(0, _LUT_ROLE_KIND, "browse")
+        self._custom_folder.addChild(browse)
+        if self._custom_lut_path:
+            self._add_custom_lut_item(self._custom_lut_path)
+        self.lut_tree.expandAll()
+
+        selected = self._lut_items.get(choice)
+        if selected is None:
+            choice = ""
+        if self._settings.value("retouch/lut_choice", "", str) != choice:
+            self._settings.setValue("retouch/lut_choice", choice)
+        self._current_lut_choice = choice
+        self._set_lut_current_item(choice)
+        self.lut_tree.currentItemChanged.connect(self._lut_current_changed)
+        self.lut_tree.itemClicked.connect(self._lut_item_clicked)
+        layout.addWidget(self.lut_tree)
+
+    def _add_custom_lut_item(self, path: str) -> QTreeWidgetItem:
+        key = lut_library.custom_choice(path)
+        existing = self._lut_items.get(key)
+        if existing is not None:
+            return existing
+        leaf = QTreeWidgetItem([Path(path).name])
+        leaf.setIcon(0, _fomantic_icon("file", 14))
+        leaf.setToolTip(0, path)
+        leaf.setData(0, _LUT_ROLE_KEY, key)
+        leaf.setData(0, _LUT_ROLE_KIND, "lut")
+        browse_index = 0
+        for index in range(self._custom_folder.childCount()):
+            if self._custom_folder.child(index).data(0, _LUT_ROLE_KIND) == "browse":
+                browse_index = index
+                break
+        self._custom_folder.insertChild(browse_index, leaf)
+        self._lut_items[key] = leaf
+        return leaf
+
+    def _set_lut_current_item(self, choice: str, *, scroll: bool = True) -> None:
+        item = self._lut_items.get(choice) or self._lut_items[""]
+        self._lut_syncing = True
+        try:
+            self.lut_tree.setCurrentItem(item)
+            if scroll:
+                self.lut_tree.scrollToItem(item)
+        finally:
+            self._lut_syncing = False
+
+    def _apply_lut_choice(self, choice: str) -> None:
+        self._current_lut_choice = choice
+        self._settings.setValue("retouch/lut_choice", choice)
+        self._settings.setValue("retouch/lut_enabled", choice != "")
+        self.lut_strength.setEnabled(choice != "")
+        self._queue_exact_preview()
+
+    def _lut_current_changed(self, current: QTreeWidgetItem | None, _previous) -> None:
+        if self._lut_syncing or current is None:
+            return
+        kind = current.data(0, _LUT_ROLE_KIND)
+        if kind == "folder":
+            return
+        if kind == "browse":
+            self._choose_custom_lut()
+            return
+        key = current.data(0, _LUT_ROLE_KEY)
+        self._apply_lut_choice(key if isinstance(key, str) else "")
+
+    def _lut_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        if item.data(0, _LUT_ROLE_KIND) == "folder":
+            item.setExpanded(not item.isExpanded())
+            self._set_lut_current_item(self._current_lut_choice, scroll=False)
+
+    def _choose_custom_lut(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
             self,
             _("Выбрать таблицу .cube"),
-            str(Path(self.lut_path.text()).parent) if self.lut_path.text() else "",
+            str(Path(self._custom_lut_path).parent) if self._custom_lut_path else "",
             _("Таблицы LUT (*.cube)"),
         )
         if not path:
+            self._set_lut_current_item(self._current_lut_choice, scroll=False)
             return
-        self.lut_path.setText(path)
-        self.lut_path.setCursorPosition(0)
+        self._custom_lut_path = path
         self._settings.setValue("retouch/lut_path", path)
-        self._queue_exact_preview()
+        self._add_custom_lut_item(path)
+        self._custom_folder.setExpanded(True)
+        choice = lut_library.custom_choice(path)
+        self._set_lut_current_item(choice)
+        self._apply_lut_choice(choice)
+
+    def _lut_choice(self) -> str:
+        return getattr(self, "_current_lut_choice", "")
+
+    def _lut_path(self) -> str:
+        return lut_library.resolve_choice(self._lut_choice())
 
     def _choose_output(self) -> None:
         path = QFileDialog.getExistingDirectory(self, _("Папка результата"), self.output.text())
@@ -788,7 +956,7 @@ class BatchRetouchDialog(QDialog):
                 bottom = max(y + 1, min(height, round(visible.bottom()) + margin))
                 region = (x, y, right - x, bottom - y)
         max_side = None if region is not None else max(1080, max(self.preview.viewport().width(), self.preview.viewport().height()) * 2)
-        self.status.clear()
+        self._set_status("")
         self.preview.set_loading(True)
         task = {"source": str(self._paths[self._index]), "max_side": max_side}
         if region is not None:
@@ -807,7 +975,7 @@ class BatchRetouchDialog(QDialog):
     def _start_batch(self, selected_only: bool = False) -> None:
         output_text = self.output.text().strip()
         if not output_text:
-            self.status.setText(_("Укажите папку результата."))
+            self._set_status(_("Укажите папку результата."))
             return
         sources = self._selected if selected_only else self._paths
         if not sources:
@@ -821,7 +989,7 @@ class BatchRetouchDialog(QDialog):
         self._batch_errors = []
         self.batch.setEnabled(False)
         self.progress.start(len(sources), _("Подготовка…"))
-        self.status.setText(_("Запущена пакетная ретушь…"))
+        self._set_status(_("Запущена пакетная ретушь…"))
         # Если предпросмотр уже загрузил модели, пакет переиспользует его
         # процесс: воркер отпустит кэш кадра и маски, но не будет заново
         # импортировать ONNX Runtime и создавать сессии моделей. Новый процесс
@@ -940,7 +1108,7 @@ class BatchRetouchDialog(QDialog):
             self._pending_previews = 0
             self.preview.set_loading(False)
         if process is self._preview_process or process is self._batch_process:
-            self.status.setText(_("Не удалось запустить воркер ретуши."))
+            self._set_status(_("Не удалось запустить воркер ретуши."))
 
     def _read_events(self, process: QProcess, preview: bool) -> None:
         if self._closed:
@@ -960,7 +1128,7 @@ class BatchRetouchDialog(QDialog):
             if kind == "progress" and not preview:
                 self._show_progress(event)
             elif kind == "stopped" and not preview:
-                self.status.setText(_("Пакетная ретушь остановлена."))
+                self._set_status(_("Пакетная ретушь остановлена."))
             elif kind == "completed" and not preview:
                 self._batch_result = (
                     int(event.get("done", 0)),
@@ -971,7 +1139,7 @@ class BatchRetouchDialog(QDialog):
                 message = str(event.get("message", ""))
                 if not preview:
                     self._batch_errors.append(message)
-                self.status.setText(_("Ошибка ретуши: {error}").format(error=message))
+                self._set_status(_("Ошибка ретуши: {error}").format(error=message))
             elif kind == "preview" and preview:
                 self._show_preview(event)
             elif kind == "finished" and preview:
@@ -997,7 +1165,7 @@ class BatchRetouchDialog(QDialog):
         elif self._batch_paused_at is not None:
             self._batch_paused_total += monotonic() - self._batch_paused_at
             self._batch_paused_at = None
-        self.status.setText(_("Пауза.") if paused else _("Пакетная ретушь продолжается…"))
+        self._set_status(_("Пауза.") if paused else _("Пакетная ретушь продолжается…"))
         utility_progress_hub().notify_changed()
 
     def _ask_stop_batch(self) -> bool:
@@ -1013,7 +1181,7 @@ class BatchRetouchDialog(QDialog):
         if self._batch_control is not None:
             self._batch_control.stop()
         self.progress.set_stopping()
-        self.status.setText(_("Останавливаю после текущего кадра…"))
+        self._set_status(_("Останавливаю после текущего кадра…"))
         utility_progress_hub().notify_changed()
         return True
 
@@ -1072,7 +1240,12 @@ class BatchRetouchDialog(QDialog):
     def _preview_done(self) -> None:
         self._pending_previews = 0
         self.preview.set_loading(False)
-        self.status.setText(_("Предпросмотр готов.") if self.preview.has_preview() else _("Не удалось подготовить предпросмотр."))
+        # Успешный предпросмотр не пишет статус: лишняя надпись над кнопками
+        # только отнимает место, а ошибку показать нужно.
+        if self.preview.has_preview():
+            self._set_status("")
+        else:
+            self._set_status(_("Не удалось подготовить предпросмотр."))
 
     def _finished(self, process: QProcess, preview: bool) -> None:
         if self._closed:
@@ -1092,7 +1265,7 @@ class BatchRetouchDialog(QDialog):
         self.batch.setEnabled(True)
         self.progress.finish()
         if stopped:
-            self.status.setText(_("Пакетная ретушь остановлена."))
+            self._set_status(_("Пакетная ретушь остановлена."))
             return
         # Код выхода процесса — плохой судья: нативные библиотеки иногда падают
         # на выгрузке моделей, когда все кадры уже записаны. Поэтому итог берётся
@@ -1102,6 +1275,7 @@ class BatchRetouchDialog(QDialog):
         if self._batch_errors:
             self.status.setText(_("Ошибка ретуши: {error}").format(error=self._batch_errors[0]))
             self.status.setToolTip("\n".join(self._batch_errors))
+            self.status.setVisible(True)
         else:
             detail = _native_failure_detail(process) if not good else ""
             self.status.setText(
@@ -1110,6 +1284,7 @@ class BatchRetouchDialog(QDialog):
                 _("Пакетная ретушь завершилась с ошибкой.")
             )
             self.status.setToolTip("")
+            self.status.setVisible(True)
 
     def _release_batch_entry(self) -> None:
         entry, self._batch_entry = self._batch_entry, None

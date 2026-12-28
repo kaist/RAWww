@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-27 15:59+0300\n"
+"POT-Creation-Date: 2026-12-28 13:23+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: de\n"
@@ -2080,10 +2080,17 @@ msgstr ""
 "Der Verarbeitungsprozess wurde beendet. Schließen und öffnen Sie das "
 "Werkzeug erneut."
 
-msgid "Модели работают в отдельном процессе и выгружаются вместе с окном."
-msgstr ""
-"Die Modelle laufen in einem separaten Prozess und werden mit dem Fenster "
-"entladen."
+msgid "Негативы"
+msgstr "Negative"
+
+msgid "Слайды"
+msgstr "Dias"
+
+msgid "Ч/Б"
+msgstr "S/W"
+
+msgid "Киноплёнка"
+msgstr "Kinofilm"
 
 msgid "РЕТУШЬ КОЖИ"
 msgstr "HAUTRETUSCHE"
@@ -2116,14 +2123,32 @@ msgstr "Helligkeit"
 msgid "Контраст"
 msgstr "Kontrast"
 
-msgid "Включить"
-msgstr "Aktivieren"
+msgid "ЭФФЕКТЫ"
+msgstr "EFFEKTE"
 
-msgid "Файл не выбран"
-msgstr "Keine Datei ausgewählt"
+msgid "Свечение"
+msgstr "Glow"
 
-msgid "Выбрать таблицу .cube"
-msgstr ".cube-Tabelle wählen"
+msgid "Ореол"
+msgstr "Halation"
+
+msgid "Блики"
+msgstr "Lichtreflexe"
+
+msgid "ЗЕРНО"
+msgstr "KORN"
+
+msgid "Количество"
+msgstr "Menge"
+
+msgid "Размер"
+msgstr "Größe"
+
+msgid "Шероховатость"
+msgstr "Rauheit"
+
+msgid "Плёнка"
+msgstr "Film"
 
 msgid "СОХРАНИТЬ В ПАПКУ"
 msgstr "IN ORDNER SPEICHERN"
@@ -2151,6 +2176,21 @@ msgstr "Frauen"
 
 msgid "Вписать в окно"
 msgstr "Ins Fenster einpassen"
+
+msgid "Без LUT"
+msgstr "Kein LUT"
+
+msgid "Встроенные луты"
+msgstr "Eingebaute LUTs"
+
+msgid "Пользовательские луты"
+msgstr "Benutzer-LUTs"
+
+msgid "Выбрать файл .cube…"
+msgstr ".cube-Datei wählen…"
+
+msgid "Выбрать таблицу .cube"
+msgstr ".cube-Tabelle wählen"
 
 msgid "Таблицы LUT (*.cube)"
 msgstr "LUT-Tabellen (*.cube)"
@@ -2192,9 +2232,6 @@ msgstr "fertig"
 #, python-brace-format
 msgid "Ретушь: {done}/{total}"
 msgstr "Retusche: {done}/{total}"
-
-msgid "Предпросмотр готов."
-msgstr "Vorschau ist fertig."
 
 msgid "Не удалось подготовить предпросмотр."
 msgstr "Vorschau konnte nicht erstellt werden."
@@ -2690,4 +2727,25 @@ msgstr "Datei existiert bereits: {path}"
 
 #~ msgid "Нейроретушь"
 #~ msgstr "Neuro-Retusche"
+
+#~ msgid "Включить"
+#~ msgstr "Aktivieren"
+
+#~ msgid "Файл не выбран"
+#~ msgstr "Keine Datei ausgewählt"
+
+#~ msgid "Свой файл…"
+#~ msgstr "Eigene Datei…"
+
+#~ msgid "Свой файл"
+#~ msgstr "Eigene Datei"
+
+#~ msgid "Модели работают в отдельном процессе и выгружаются вместе с окном."
+#~ msgstr ""
+#~ "Die Modelle laufen in einem separaten"
+#~ " Prozess und werden mit dem Fenster"
+#~ " entladen."
+
+#~ msgid "Предпросмотр готов."
+#~ msgstr "Vorschau ist fertig."
 

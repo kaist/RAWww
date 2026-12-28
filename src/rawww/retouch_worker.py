@@ -29,9 +29,13 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .imaging import RAW_EXTENSIONS, _rawpy, decode_original_pixels, decode_pixels, read_export_metadata
+from .film_effects import LightMapCache
 from .retouch_core_math import stage_active
 from .retouch_models import RetouchCache
-from .retouch_pipeline import MASK_SIDE, RetouchSettings, SkinMasks, SkinRetoucher, crop_masks
+from .retouch_pipeline import (
+    MASK_SIDE, FinishContext, RetouchSettings, SkinMasks, SkinRetoucher,
+    adjust_colour, crop_masks,
+)
 from .runtime_paths import data_path
 
 
@@ -128,7 +132,9 @@ class _Preview:
     def __init__(self, retoucher: SkinRetoucher) -> None:
         self._retoucher = retoucher
         self._frame: _Frame | None = None
-        self._whole: tuple[str, np.ndarray, SkinMasks, tuple[int, int]] | None = None
+        self._whole: tuple[str, np.ndarray, SkinMasks | None, tuple[int, int]] | None = None
+        self._whole_light: tuple[tuple[str, np.ndarray, tuple[float, float, float]], np.ndarray] | None = None
+        self._light_cache = LightMapCache()
 
     def run(self, task: dict, settings: RetouchSettings, *, stale) -> None:
         source = Path(task["source"])
@@ -157,7 +163,78 @@ class _Preview:
         )
         if result is None or stale():
             return
-        self._send(frame, self._retoucher.finish(result, settings), exact=True)
+        finished = self._finish(source, frame, region, result, settings)
+        if stale():
+            return
+        self._send(frame, finished, exact=True)
+
+    def _finish(
+        self,
+        source: Path,
+        frame: _Frame,
+        region: tuple[int, int, int, int] | None,
+        result: np.ndarray,
+        settings: RetouchSettings,
+    ) -> np.ndarray:
+        """Доводит кадр с учётом положения кропа 100 % в полном снимке.
+
+        Свечение/ореол/блики всегда считаются от целого кадра: для кропа
+        источником карт служит закэшированный уменьшенный снимок, а для
+        кадра «вписать» — сам кадр предпросмотра. Зерно и карты света
+        переиспользуются при прокрутке и движении ползунков.
+        """
+        has_light = any(
+            float(getattr(settings, name, 0.0)) > 0.0
+            for name in ("glow", "halation", "flares")
+        )
+        has_grain = float(getattr(settings, "grain_amount", 0.0)) > 0.0
+        if not has_light and not has_grain:
+            return self._retoucher.finish(result, settings)
+        if region is None:
+            # Кадр «вписать» — это весь кадр: порядок и источник карт света те
+            # же, что в пакете (карты строятся по уже обработанному кадру).
+            if has_light:
+                return self._retoucher.finish(
+                    result, settings, context=FinishContext(), light_cache=self._light_cache,
+                )
+            return self._retoucher.finish(result, settings)
+        context = FinishContext(origin=frame.origin, full_size=frame.full_size)
+        if has_light:
+            whole = self._light_whole(source, self._whole_frame(source), settings)
+            context = FinishContext(origin=frame.origin, full_size=frame.full_size, whole=whole)
+            return self._retoucher.finish(
+                result, settings, context=context, light_cache=self._light_cache,
+            )
+        return self._retoucher.finish(result, settings, context=context)
+
+    def _whole_frame(self, source: Path) -> np.ndarray:
+        """Уменьшенный целый снимок (RGB), кэшированный на источник."""
+        cached = self._whole
+        if cached is None or cached[0] != str(source):
+            whole, _origin, _full = _read(source, MASK_SIDE)
+            cached = (str(source), whole, None, (whole.shape[1], whole.shape[0]))
+            self._whole = cached
+        return cached[1]
+
+    def _light_whole(self, source: Path, whole: np.ndarray, settings: RetouchSettings) -> np.ndarray:
+        """Целый кадр для карт света с учётом правки цвета (кэш на настройки).
+
+        Пакетный кадр строит карты по кадру после правки яркости/контраста/
+        насыщенности; для 100 %-кропа тот же цвет применяется к уменьшенному
+        целому снимку. Массив переиспользуется при прокрутке и движении
+        ползунков света, поэтому карты в `LightMapCache` остаются актуальными.
+        """
+        colour = (
+            float(getattr(settings, "brightness", 0.0)),
+            float(getattr(settings, "contrast", 0.0)),
+            float(getattr(settings, "saturation", 0.0)),
+        )
+        cached = self._whole_light
+        if cached is not None and cached[0][0] == str(source) and cached[0][1] is whole and cached[0][2] == colour:
+            return cached[1]
+        adjusted = adjust_colour(whole, *colour)
+        self._whole_light = ((str(source), whole, colour), adjusted)
+        return adjusted
 
     def _masks(
         self,
@@ -178,21 +255,19 @@ class _Preview:
         """
         if region is None:
             return self._retoucher.skin_masks(frame.rgb, include_gender=include_gender)
+        whole = self._whole_frame(source)
         cached = self._whole
-        if cached is None or cached[0] != str(source):
-            whole, _origin, _full = _read(source, MASK_SIDE)
-            cached = (
-                str(source),
-                whole,
-                self._retoucher.skin_masks(whole, include_gender=include_gender),
-                (whole.shape[1], whole.shape[0]),
-            )
+        assert cached is not None
+        if cached[2] is None:
+            masks = self._retoucher.skin_masks(whole, include_gender=include_gender)
+            cached = (cached[0], cached[1], masks, cached[3])
             self._whole = cached
         elif include_gender and not cached[2].gender_ready:
             masks = self._retoucher.ensure_gender_masks(cached[1], cached[2])
             cached = (cached[0], cached[1], masks, cached[3])
             self._whole = cached
         _key, _whole_rgb, masks, size = cached
+        assert masks is not None
         share = (size[0] / frame.full_size[0], size[1] / frame.full_size[1])
         left, top = frame.origin
         box = (

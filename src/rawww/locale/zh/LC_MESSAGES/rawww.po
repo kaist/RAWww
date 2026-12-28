@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-27 15:59+0300\n"
+"POT-Creation-Date: 2026-12-28 13:23+0300\n"
 "PO-Revision-Date: 2026-07-21 17:06+0000\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh\n"
@@ -1994,8 +1994,17 @@ msgstr "无法加载模型"
 msgid "Процесс обработки завершился. Закройте и откройте утилиту снова."
 msgstr "处理进程已退出。请关闭并重新打开此工具。"
 
-msgid "Модели работают в отдельном процессе и выгружаются вместе с окном."
-msgstr "模型在独立进程中运行，并随窗口一起卸载。"
+msgid "Негативы"
+msgstr "负片"
+
+msgid "Слайды"
+msgstr "反转片"
+
+msgid "Ч/Б"
+msgstr "黑白"
+
+msgid "Киноплёнка"
+msgstr "电影胶片"
 
 msgid "РЕТУШЬ КОЖИ"
 msgstr "皮肤修饰"
@@ -2028,14 +2037,32 @@ msgstr "亮度"
 msgid "Контраст"
 msgstr "对比度"
 
-msgid "Включить"
-msgstr "启用"
+msgid "ЭФФЕКТЫ"
+msgstr "效果"
 
-msgid "Файл не выбран"
-msgstr "未选择文件"
+msgid "Свечение"
+msgstr "辉光"
 
-msgid "Выбрать таблицу .cube"
-msgstr "选择 .cube 表"
+msgid "Ореол"
+msgstr "光晕"
+
+msgid "Блики"
+msgstr "镜头光晕"
+
+msgid "ЗЕРНО"
+msgstr "颗粒"
+
+msgid "Количество"
+msgstr "数量"
+
+msgid "Размер"
+msgstr "大小"
+
+msgid "Шероховатость"
+msgstr "粗糙度"
+
+msgid "Плёнка"
+msgstr "胶片"
 
 msgid "СОХРАНИТЬ В ПАПКУ"
 msgstr "保存到文件夹"
@@ -2063,6 +2090,21 @@ msgstr "女性"
 
 msgid "Вписать в окно"
 msgstr "适应窗口"
+
+msgid "Без LUT"
+msgstr "无 LUT"
+
+msgid "Встроенные луты"
+msgstr "内置 LUT"
+
+msgid "Пользовательские луты"
+msgstr "用户 LUT"
+
+msgid "Выбрать файл .cube…"
+msgstr "选择 .cube 文件…"
+
+msgid "Выбрать таблицу .cube"
+msgstr "选择 .cube 表"
 
 msgid "Таблицы LUT (*.cube)"
 msgstr "LUT 表 (*.cube)"
@@ -2104,9 +2146,6 @@ msgstr "完成"
 #, python-brace-format
 msgid "Ретушь: {done}/{total}"
 msgstr "修图：{done}/{total}"
-
-msgid "Предпросмотр готов."
-msgstr "预览已准备好。"
 
 msgid "Не удалось подготовить предпросмотр."
 msgstr "无法准备预览。"
@@ -2585,4 +2624,22 @@ msgstr "文件已存在：{path}"
 
 #~ msgid "Нейроретушь"
 #~ msgstr "神经网络修饰"
+
+#~ msgid "Включить"
+#~ msgstr "启用"
+
+#~ msgid "Файл не выбран"
+#~ msgstr "未选择文件"
+
+#~ msgid "Свой файл…"
+#~ msgstr "自定义文件…"
+
+#~ msgid "Свой файл"
+#~ msgstr "自定义文件"
+
+#~ msgid "Модели работают в отдельном процессе и выгружаются вместе с окном."
+#~ msgstr "模型在独立进程中运行，并随窗口一起卸载。"
+
+#~ msgid "Предпросмотр готов."
+#~ msgstr "预览已准备好。"
 

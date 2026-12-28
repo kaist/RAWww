@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-27 15:59+0300\n"
+"POT-Creation-Date: 2026-12-28 13:23+0300\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -1952,7 +1952,16 @@ msgstr ""
 msgid "Процесс обработки завершился. Закройте и откройте утилиту снова."
 msgstr ""
 
-msgid "Модели работают в отдельном процессе и выгружаются вместе с окном."
+msgid "Негативы"
+msgstr ""
+
+msgid "Слайды"
+msgstr ""
+
+msgid "Ч/Б"
+msgstr ""
+
+msgid "Киноплёнка"
 msgstr ""
 
 msgid "РЕТУШЬ КОЖИ"
@@ -1985,13 +1994,31 @@ msgstr ""
 msgid "Контраст"
 msgstr ""
 
-msgid "Включить"
+msgid "ЭФФЕКТЫ"
 msgstr ""
 
-msgid "Файл не выбран"
+msgid "Свечение"
 msgstr ""
 
-msgid "Выбрать таблицу .cube"
+msgid "Ореол"
+msgstr ""
+
+msgid "Блики"
+msgstr ""
+
+msgid "ЗЕРНО"
+msgstr ""
+
+msgid "Количество"
+msgstr ""
+
+msgid "Размер"
+msgstr ""
+
+msgid "Шероховатость"
+msgstr ""
+
+msgid "Плёнка"
 msgstr ""
 
 msgid "СОХРАНИТЬ В ПАПКУ"
@@ -2019,6 +2046,21 @@ msgid "Женщины"
 msgstr ""
 
 msgid "Вписать в окно"
+msgstr ""
+
+msgid "Без LUT"
+msgstr ""
+
+msgid "Встроенные луты"
+msgstr ""
+
+msgid "Пользовательские луты"
+msgstr ""
+
+msgid "Выбрать файл .cube…"
+msgstr ""
+
+msgid "Выбрать таблицу .cube"
 msgstr ""
 
 msgid "Таблицы LUT (*.cube)"
@@ -2060,9 +2102,6 @@ msgstr ""
 
 #, python-brace-format
 msgid "Ретушь: {done}/{total}"
-msgstr ""
-
-msgid "Предпросмотр готов."
 msgstr ""
 
 msgid "Не удалось подготовить предпросмотр."

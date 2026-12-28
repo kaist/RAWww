@@ -1628,6 +1628,17 @@ def apply_theme(app: QApplication) -> None:
             color: #dfe6ef;
             padding: 0 10px;
         }
+        QTreeWidget#batchRetouchLutTree {
+            background: #181818;
+            border: 1px solid #4c5967;
+            border-radius: 6px;
+            color: #dfe6ef;
+            padding: 3px;
+            outline: 0;
+        }
+        QTreeWidget#batchRetouchLutTree::item { padding: 2px 1px; border-radius: 3px; }
+        QTreeWidget#batchRetouchLutTree::item:selected { background: #355d8c; color: #ffffff; }
+        QTreeWidget#batchRetouchLutTree::item:hover:!selected { background: #2a323a; }
         QToolButton#batchRetouchBrowse {
             border: 1px solid #4a5662;
             border-radius: 6px;
@@ -1810,6 +1821,12 @@ def apply_theme(app: QApplication) -> None:
         }
         QPushButton#batchResizePrimaryButton:hover { background: #3d6f9d; }
         QPushButton#batchResizePrimaryButton:disabled { background: #303030; border-color: #464646; color: #777d84; }
+        QDialog#batchRetouchDialog QPushButton#batchResizePrimaryButton,
+        QDialog#batchRetouchDialog QPushButton#batchResizeSecondaryButton {
+            min-height: 22px;
+            padding: 2px 10px;
+            font-size: 11px;
+        }
         QWidget#viewerAiPanel {
             min-height: 30px;
             background: transparent;

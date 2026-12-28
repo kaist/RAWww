@@ -25,6 +25,9 @@ dependencies = [
     "send2trash>=2.1.0",
     "threadpoolctl>=3.6.0",
     "pyexiv2>=2.15.5",
+    # Необязательный по смыслу, но всегда устанавливаемый GPU-проход эффектов:
+    # при отсутствии адаптера код сам откатывается на numpy-реализацию.
+    "wgpu>=0.33,<0.34",
 ]
 
 [project.scripts]
@@ -42,7 +45,10 @@ version = { attr = "rawww.version.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-rawww = ["_native/*.dll", "_native/*.so", "_native/*.dylib"]
+rawww = [
+    "_native/*.dll", "_native/*.so", "_native/*.dylib",
+    "assets/luts/*/*.cube",
+]
 
 [dependency-groups]
 dev = [

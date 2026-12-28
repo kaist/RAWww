@@ -498,12 +498,15 @@ class PipelineOrderTest(unittest.TestCase):
         self.assertEqual(prepare.call_count, 2)
 
     def test_lut_lands_after_colour(self) -> None:
+        # Проверяем именно numpy-порядок: GPU-проход LUT проверяется отдельно
+        # и намеренно отличается интерполяцией (тетраэдральная против Pillow).
         settings = RetouchSettings(
             brightness=.5,
             lut_path=str(self.path),
             lut_strength=1.0,
         )
-        result = self.retoucher.finish(self.rgb, settings)
+        with mock.patch.dict(os.environ, {"RAWEWW_DISABLE_GPU_EFFECTS": "1"}):
+            result = self.retoucher.finish(self.rgb, settings)
         brightened = adjust_colour(self.rgb, .5, 0.0, 0.0)
         expected = apply_lut(brightened, load_cube_lut(self.path), 1.0)
         self.assertTrue(np.array_equal(result, expected))

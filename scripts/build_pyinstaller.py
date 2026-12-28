@@ -320,6 +320,9 @@ def main() -> None:
             # pyexiv2 подгружает расширение и libexiv2 через ctypes, поэтому
             # PyInstaller не видит их обычным статическим анализом импортов.
             "--collect-all", "pyexiv2",
+            # GPU-экономика эффектов: wgpu тянет нативную библиотеку wgpu_native
+            # из resources, её PyInstaller сам не находит.
+            "--collect-all", "wgpu",
             "--hidden-import", "rawpy",
             "--add-binary", f"{preview_bridge}{os.pathsep}rawww/_native",
             "--hidden-import", "rawww._build_version",
